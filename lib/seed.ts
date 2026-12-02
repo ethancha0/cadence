@@ -1,6 +1,6 @@
 // Demo data for local mode (from the design prototype), dated relative to today.
 import { isoDate, startOfDay } from "./format";
-import type { Block, Category, Note, Priority, Session, Snapshot, Task } from "./types";
+import type { Block, CalColor, Category, Note, Priority, Session, Snapshot, Task } from "./types";
 
 const uid = () => crypto.randomUUID();
 
@@ -16,8 +16,9 @@ export function seedSnapshot(): Snapshot {
 
   const catNames = ["Classwork", "ZotMeet", "Tomo no Kai", "Bass Guitar", "Personal Projects"];
   const goals = [360, 180, 120, 90, 120]; // weekly goals, minutes
+  const colors: CalColor[] = ["indigo", "teal", "rose", "clay", "sage"];
   const categories: Category[] = catNames.map((name, position) => ({
-    id: uid(), name, position, archived: false, created_at: created, weekly_goal_minutes: goals[position],
+    id: uid(), name, position, archived: false, created_at: created, weekly_goal_minutes: goals[position], color: colors[position],
   }));
   const [classwork, zotmeet, tomo, bass, personal] = categories.map((c) => c.id);
 

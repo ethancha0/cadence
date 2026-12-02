@@ -12,6 +12,15 @@ export const PRIO_CLASS: Record<Priority, string> = { high: "tag-accent", medium
 export const byDueThenPriority = (a: Pick<Task, "due_date" | "priority">, b: Pick<Task, "due_date" | "priority">) =>
   (a.due_date ?? "9999").localeCompare(b.due_date ?? "9999") || PRIO_RANK[b.priority] - PRIO_RANK[a.priority];
 
+/** Due date ascending (no date last), then category position, then priority high → low, then oldest first. */
+export const byDueThenCategory =
+  (positionOf: (categoryId: string) => number) =>
+  (a: Pick<Task, "due_date" | "priority" | "category_id" | "created_at">, b: Pick<Task, "due_date" | "priority" | "category_id" | "created_at">) =>
+    (a.due_date ?? "9999").localeCompare(b.due_date ?? "9999") ||
+    positionOf(a.category_id) - positionOf(b.category_id) ||
+    PRIO_RANK[b.priority] - PRIO_RANK[a.priority] ||
+    a.created_at.localeCompare(b.created_at);
+
 export function startOfDay(d: Date = new Date()): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
@@ -45,6 +54,19 @@ export function dueLabel(due: string | null): string {
   if (d === 0) return "Due today";
   if (d === 1) return "Due tomorrow";
   return `Due ${WD[parseIsoDate(due!).getDay()]} · ${d} days`;
+}
+
+/** The Tasks page's two-line date margin: [label, sub]. Overdue, today and tomorrow are the ones to colour (see dueSoon). */
+export function dueMargin(due: string | null): [string, string] {
+  const d = daysUntil(due);
+  if (d == null) return ["No date", "someday"];
+  const date = parseIsoDate(due!);
+  const wd = WD[date.getDay()];
+  if (d < 0) return [`${wd} ${date.getDate()}`, `${-d} day${d === -1 ? "" : "s"} late`];
+  if (d === 0) return ["Today", `${wd} ${MON[date.getMonth()]} ${date.getDate()}`];
+  if (d === 1) return ["Tomorrow", `${wd} ${MON[date.getMonth()]} ${date.getDate()}`];
+  if (d < 7) return [`${wd} ${date.getDate()}`, `in ${d} days`];
+  return [`${MON[date.getMonth()]} ${date.getDate()}`, `in ${d} days`];
 }
 
 export function dueSoon(due: string | null): boolean {

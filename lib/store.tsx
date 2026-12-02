@@ -6,7 +6,7 @@ import { getBackend } from "./backend";
 import { DEFAULT_DAY_SETTINGS } from "./calendar";
 import { byDueThenPriority, daysSince, startOfWeek } from "./format";
 import { computeSplit, type SplitItem } from "./split";
-import type { Block, Category, DaySettings, Note, PlannedSession, Priority, QuickNote, Session, Settings, Snapshot, Table, Task } from "./types";
+import type { Block, CalColor, Category, DaySettings, Note, PlannedSession, Priority, QuickNote, Session, Settings, Snapshot, Table, Task } from "./types";
 
 const EMPTY: Snapshot = { categories: [], tasks: [], notes: [], sessions: [], blocks: [], planned: [] };
 const uid = () => crypto.randomUUID();
@@ -521,6 +521,7 @@ function useStoreValue({ poll }: StoreOptions = {}) {
     daySettings,
     updateDaySettings,
     setCategoryGoal: (id: string, minutes: number | null) => void patch("categories", id, { weekly_goal_minutes: minutes }),
+    setCategoryColor: (id: string, color: CalColor) => void patch("categories", id, { color }),
     addPlanned,
     updatePlanned: (id: string, p: Partial<PlannedSession>) => void patch("planned", id, p),
     removePlanned: (id: string) => void drop("planned", id),

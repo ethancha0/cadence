@@ -1,20 +1,20 @@
 "use client";
 
 import { useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import { CAL_COLOR_LABEL, CAL_COLORS, isGoogleIcalUrl, maskIcalUrl } from "@/lib/calendar";
 import { DEMO_CALENDARS } from "@/lib/demo-calendar";
 import { useStore } from "@/lib/store";
 import type { CalColor, CalendarFeed } from "@/lib/types";
 import { useGoogleCalendar } from "@/lib/useGoogleCalendar";
 
-function ColorPick({ name, value, onChange }: { name: string; value: CalColor; onChange: (c: CalColor) => void }) {
+export function ColorPick({ name, value, onChange }: { name: string; value: CalColor; onChange: (c: CalColor) => void }) {
   return (
     <div className="color-pick" role="radiogroup" aria-label="Colour">
       {CAL_COLORS.map((c) => (
         <label key={c} title={CAL_COLOR_LABEL[c]}>
           <input type="radio" name={name} checked={value === c} onChange={() => onChange(c)} aria-label={CAL_COLOR_LABEL[c]} />
-          <span style={{ background: `var(--cal-${c}-bg)`, boxShadow: `inset 0 0 0 2px var(--cal-${c}-sw)` }} />
+          <span style={{ background: `var(--cal-${c}-bg)`, "--sw": `var(--cal-${c}-sw)` } as CSSProperties} />
         </label>
       ))}
     </div>

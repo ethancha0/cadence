@@ -1,5 +1,5 @@
 // Calendar feeds: colours, URL rules and defaults. Pure, so the API route and the client share it.
-import type { CalColor, CalendarFeed, DaySettings, GoogleStatus } from "./types";
+import type { CalColor, CalendarFeed, Category, DaySettings, GoogleStatus } from "./types";
 
 /** In picker order. Each maps to --cal-<name>-bg / -fg / -sw in globals.css. */
 export const CAL_COLORS: CalColor[] = ["slate", "teal", "sage", "plum", "clay", "indigo", "rose", "stone"];
@@ -7,6 +7,11 @@ export const CAL_COLORS: CalColor[] = ["slate", "teal", "sage", "plum", "clay", 
 export const CAL_COLOR_LABEL: Record<CalColor, string> = {
   slate: "Slate", teal: "Teal", sage: "Sage", plum: "Plum", clay: "Clay", indigo: "Indigo", rose: "Rose", stone: "Stone",
 };
+
+/** A category's colour: the one picked in Manage, else one by its place (`index`) in activeCategories. */
+export function categoryColor(c: Pick<Category, "color">, index: number): CalColor {
+  return c.color ?? CAL_COLORS[((index % CAL_COLORS.length) + CAL_COLORS.length) % CAL_COLORS.length];
+}
 
 export const DEFAULT_DAY_SETTINGS: DaySettings = { timezone: "UTC", day_start: "09:00", wind_down: "23:00", calendars: [] };
 

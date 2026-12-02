@@ -7,6 +7,7 @@ export interface Category {
   archived: boolean;
   created_at: string;
   weekly_goal_minutes?: number | null; // optional: rows saved before the week planner lack it
+  color?: CalColor | null; // optional: rows saved before supabase/tasks.sql lack it; see categoryColor()
 }
 
 export interface Task {
