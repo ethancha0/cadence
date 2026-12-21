@@ -1,0 +1,117 @@
+// Google Calendar from the Edge Functions: adds an event to the user's primary calendar with the grant they gave in
+// Settings → Connect Google Calendar (the google_connections row, which RLS lets only its owner read). The same OAuth
+// client as lib/google.ts, so the function needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET as secrets to refresh it.
+// No npm: imports, so `node --test` can load it (gcal.test.ts).
+
+const API = "https://www.googleapis.com/calendar/v3";
+const TOKEN_URL = "https://oauth2.googleapis.com/token";
+const TIMEOUT_MS = 10_000;
+
+export type GCalCode = "not-configured" | "not-connected" | "read-only" | "revoked" | "api-off" | "error";
+
+/** Message is safe to show the user. */
+export class GCalError extends Error {
+  readonly code: GCalCode;
+  constructor(message: string, code: GCalCode = "error") {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface Creds {
+  clientId: string;
+  clientSecret: string;
+}
+
+interface Connection {
+  user_id: string;
+  refresh_token: string;
+  access_token: string | null;
+  access_expires: string | null;
+}
+
+// The supabase-js client, typed loosely so this file needs no npm: import.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Db = { from(table: string): any };
+type Fetch = typeof fetch;
+
+/** A timed event. start and end are instants (ISO 8601); timeZone is the user's, so Google shows it in their zone. */
+export interface NewEvent {
+  title: string;
+  description?: string;
+  start: string;
+  end: string;
+  timeZone: string;
+  /** Kept in the event's private extended properties, so the event can be traced back to Cadence. */
+  source?: string;
+}
+
+export function eventBody(e: NewEvent) {
+  return {
+    summary: e.title,
+    ...(e.description && { description: e.description }),
+    start: { dateTime: new Date(e.start).toISOString(), timeZone: e.timeZone },
+    end: { dateTime: new Date(e.end).toISOString(), timeZone: e.timeZone },
+    ...(e.source && { extendedProperties: { private: { cadence: e.source } } }),
+  };
+}
+
+/** The signed-in user's grant, or a GCalError saying why there isn't one. */
+async function connection(db: Db): Promise<Connection> {
+  const { data, error } = await db.from("google_connections").select("user_id, refresh_token, access_token, access_expires").maybeSingle();
+  if (error) {
+    if (error.code === "42P01" || error.code === "PGRST205") throw new GCalError("Google Calendar isn't set up (run supabase/google.sql).", "not-connected");
+    throw new GCalError(error.message);
+  }
+  if (!data) throw new GCalError("Google Calendar isn't connected. Connect it in Cadence's Settings.", "not-connected");
+  return data;
+}
+
+/** A live access token: the cached one if it has more than a minute left, else a refreshed one, cached in the row. */
+export async function accessToken(db: Db, creds: Creds, c: Connection, f: Fetch = fetch): Promise<string> {
+  if (c.access_token && c.access_expires && Date.parse(c.access_expires) - Date.now() > 60_000) return c.access_token;
+  if (!creds.clientId || !creds.clientSecret) {
+    throw new GCalError("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET aren't set on the Edge Function (see the README).", "not-configured");
+  }
+  const res = await f(TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: creds.clientId, client_secret: creds.clientSecret, grant_type: "refresh_token", refresh_token: c.refresh_token }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (body.error === "invalid_client") throw new GCalError("Google didn't accept GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET on the Edge Function.", "not-configured");
+    if (body.error === "invalid_grant") throw new GCalError("Google access was revoked or has expired. Reconnect in Cadence's Settings.", "revoked");
+    throw new GCalError(`Google refused the token refresh (${body.error ?? res.status}).`);
+  }
+  const expires = new Date(Date.now() + (body.expires_in ?? 3600) * 1000).toISOString();
+  // Best effort: a failed cache write only means the next call refreshes again.
+  await db.from("google_connections").update({ access_token: body.access_token, access_expires: expires }).eq("user_id", c.user_id);
+  return body.access_token;
+}
+
+/** Adds the event to the user's primary Google calendar. */
+export async function createEvent(db: Db, creds: Creds, e: NewEvent, f: Fetch = fetch): Promise<{ id: string; link: string | null }> {
+  const tok = await accessToken(db, creds, await connection(db), f);
+  const res = await f(`${API}/calendars/primary/events?fields=id,htmlLink`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+    body: JSON.stringify(eventBody(e)),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (res.ok) {
+    const out = (await res.json()) as { id: string; htmlLink?: string };
+    return { id: out.id, link: out.htmlLink ?? null };
+  }
+  const body = await res.text().catch(() => "");
+  if (res.status === 401) throw new GCalError("Google access was revoked. Reconnect in Cadence's Settings.", "revoked");
+  if (res.status === 403 && /accessNotConfigured|SERVICE_DISABLED/.test(body)) {
+    throw new GCalError("The Google Calendar API is turned off in the Google Cloud project.", "api-off");
+  }
+  // Connected before quick capture: the grant only allows reading.
+  if (res.status === 403 && /insufficient|PERMISSION|scope/i.test(body)) {
+    throw new GCalError("Cadence can only read this Google Calendar so far. Reconnect it in Cadence's Settings to let it add events.", "read-only");
+  }
+  throw new GCalError(`Google answered ${res.status}.`);
+}

@@ -159,7 +159,7 @@ export function CalendarSettings() {
       <section>
         <h6>Calendars</h6>
         <p className="text-muted small">
-          Events from your calendars show in colour on the Week page. Cadence adds an event to your Google Calendar only when you confirm one from quick capture on the Tasks page, and never changes or deletes existing events.
+          Events from your calendars show in colour on the Week page. Cadence adds an event to your Google Calendar only when you confirm one from quick capture on the Tasks page, or when Claude plans a session or a timed task for you through the Claude connector. It never changes or deletes existing events.
         </p>
         {mode === "local" ? (
           <>

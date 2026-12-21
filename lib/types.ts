@@ -91,6 +91,8 @@ export interface PlannedSession {
   status: PlannedStatus;
   session_id: string | null;
   skip_reason: string | null;
+  /** The Google Calendar event made with it (the connector's add_planned_session), hidden on the Week page so it doesn't show twice. */
+  google_event_id?: string | null;
   created_at: string;
 }
 

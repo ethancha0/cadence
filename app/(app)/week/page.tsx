@@ -95,11 +95,15 @@ function Week() {
 
   // ---------- events and blocks, as spans on the grid ----------
 
+  // Google events that the Claude connector made for a planned block: the block already shows them.
+  const mirrored = useMemo(() => new Set(planned.flatMap((p) => (p.google_event_id ? [p.google_event_id] : []))), [planned]);
+
   const { events, allDay } = useMemo(() => {
     const events: GridEvent[] = [];
     const allDay: { day: number; title: string; color: CalColor; id: string }[] = [];
     for (const e of cal.events) {
       if (hidden[e.calendar]) continue;
+      if (mirrored.size && mirrored.has(e.id.slice(e.id.lastIndexOf(":") + 1))) continue; // ids are "<feed>:<Google event id>"
       const color = colorOf.get(e.calendar) ?? "stone";
       if (e.allDay) {
         // start/end are YYYY-MM-DD, end exclusive
@@ -118,7 +122,7 @@ function Week() {
       }
     }
     return { events, allDay };
-  }, [cal.events, hidden, colorOf, monday]);
+  }, [cal.events, hidden, colorOf, monday, mirrored]);
 
   const weekPlanned = useMemo(
     () => planned.filter((p) => p.category_id && Date.parse(p.starts_at) < sunday.getTime() && Date.parse(p.ends_at) > monday.getTime()),

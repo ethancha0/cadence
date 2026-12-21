@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "lib": ["deno.ns", "deno.unstable", "dom", "esnext"], "strict": true },
+  "exclude": ["**/*.test.ts"]
+}

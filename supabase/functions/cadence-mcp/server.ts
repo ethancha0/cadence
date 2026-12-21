@@ -5,8 +5,21 @@ import { z } from "npm:zod@^4.3.6";
 import { byDueThenPriority } from "../../../lib/format.ts";
 import { computeSplit } from "../../../lib/split.ts";
 import type { Category, Note, PlanItem, PlannedSession, Task } from "../../../lib/types.ts";
+import { type Creds, createEvent, GCalError, type NewEvent } from "../_shared/gcal.ts";
+import { LEVELS, levelOf, missingColumn, onAdd, onComplete, requested } from "./level.ts";
 
 export type Db = SupabaseClient;
+
+export interface Options {
+  /** The OAuth client that Settings → Connect Google Calendar uses; defaults to the GOOGLE_CLIENT_ID / _SECRET secrets. */
+  google?: Creds;
+  /** For tests: stands in for Google's HTTP endpoints. */
+  fetch?: typeof fetch;
+}
+
+const env = (k: string) => (globalThis as { Deno?: { env: { get(k: string): string | undefined } } }).Deno?.env.get(k) ?? "";
+const TASK_COLS = "id, category_id, title, priority, due_date, done_at, created_at";
+const levelParam = z.enum(LEVELS);
 type Out = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 const ok = (value: unknown): Out => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -57,9 +70,24 @@ async function instant(db: Db, raw: string): Promise<string> {
 }
 
 /** Tools, registered on a fresh server per request (Edge Functions are stateless). */
-export function cadenceServer(db: Db): McpServer {
-  const server = new McpServer({ name: "cadence", version: "1.0.0" });
+export function cadenceServer(db: Db, opts: Options = {}): McpServer {
+  const server = new McpServer({ name: "cadence", version: "1.1.0" });
   const run = (fn: () => Promise<unknown>) => fn().then(ok, (e) => fail(e instanceof Error ? e.message : String(e)));
+  const creds = opts.google ?? { clientId: env("GOOGLE_CLIENT_ID"), clientSecret: env("GOOGLE_CLIENT_SECRET") };
+
+  /** Adds the event to Google Calendar. A failure is reported in the result, never fails the tool: the Cadence write stands. */
+  const toCalendar = async (e: NewEvent) => {
+    try {
+      const { id, link } = await createEvent(db, creds, e, opts.fetch);
+      return { event_id: id, link };
+    } catch (err) {
+      if (!(err instanceof GCalError)) console.error("Google Calendar insert failed", err);
+      return {
+        error: err instanceof GCalError ? err.message : err instanceof Error && err.name === "TimeoutError" ? "Google timed out." : "Couldn't reach Google.",
+        code: err instanceof GCalError ? err.code : "error",
+      };
+    }
+  };
 
   // ---------- read ----------
 
@@ -100,7 +128,8 @@ export function cadenceServer(db: Db): McpServer {
     "list_tasks",
     {
       title: "List tasks",
-      description: "The user's to-dos: open ones by default, sorted by due date then priority. Filter by category (id or name) or status.",
+      description:
+        "The user's to-dos: open ones by default, sorted by due date then priority. Filter by category (id or name) or status. Each task's level says how it logs to the Google Sheet: for a done task, \"full\" or \"minimum\" as it was checked off; for an open one, the level it was added with; null when none was given (logged as Minimum unless the day's minutes reach Full).",
       inputSchema: z.object({
         status: z.enum(["open", "done", "all"]).default("open"),
         category: z.string().optional().describe("Category id or name"),
@@ -110,13 +139,21 @@ export function cadenceServer(db: Db): McpServer {
     },
     ({ status, category, limit }) =>
       run(async () => {
-        let q = db.from("tasks").select("id, category_id, title, priority, due_date, done_at, created_at");
-        if (category) q = q.eq("category_id", (await findCategory(db, category)).id);
-        if (status === "open") q = q.is("done_at", null);
-        if (status === "done") q = q.not("done_at", "is", null).order("done_at", { ascending: false });
-        const tasks = must(await q.limit(status === "open" ? 1000 : limit)) as Task[];
+        const catId = category ? (await findCategory(db, category)).id : null;
+        const query = (cols: string) => {
+          let q = db.from("tasks").select(cols);
+          if (catId) q = q.eq("category_id", catId);
+          if (status === "open") q = q.is("done_at", null);
+          if (status === "done") q = q.not("done_at", "is", null).order("done_at", { ascending: false });
+          return q.limit(status === "open" ? 1000 : limit);
+        };
+        let r = await query(`${TASK_COLS}, done_full`);
+        if (missingColumn(r.error)) r = await query(TASK_COLS); // sheet-sync.sql not run (again) yet: no levels
+        const tasks = must(r) as unknown as Task[];
         const cats = new Map((must(await db.from("categories").select("id, name")) as Category[]).map((c) => [c.id, c.name]));
-        return (status === "open" ? [...tasks].sort(byDueThenPriority) : tasks).slice(0, limit).map((t) => ({ ...t, category: cats.get(t.category_id) ?? null }));
+        return (status === "open" ? [...tasks].sort(byDueThenPriority) : tasks)
+          .slice(0, limit)
+          .map(({ done_full, ...t }) => ({ ...t, category: cats.get(t.category_id) ?? null, level: levelOf(done_full) }));
       }),
   );
 
@@ -254,18 +291,45 @@ export function cadenceServer(db: Db): McpServer {
     "add_task",
     {
       title: "Add a task",
-      description: "Add a to-do to a category.",
+      description:
+        "Add a to-do to a category. level (Sheet-synced categories only) is how it logs to the Google Sheet when it's completed without one: \"full\" for a task that is the whole goal for the day, \"minimum\" for part of it; leave it out to decide when it's completed. With due_date and due_time it also goes on the user's primary Google Calendar (if they connected it in Settings) for duration_minutes; the result's google_calendar has the event id and link, or why it couldn't be added. Cadence stores only the due date, not the time.",
       inputSchema: z.object({
         title: z.string().trim().min(1).max(300),
         category: z.string().describe("Category id or name"),
         priority: z.enum(["high", "medium", "low"]).default("medium"),
         due_date: day.optional().describe("YYYY-MM-DD"),
+        level: levelParam.optional().describe("For Sheet-synced categories: the level it logs at when completed without one"),
+        due_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "HH:MM, 24-hour").optional().describe("HH:MM in the user's timezone; needs due_date. Puts the task on Google Calendar"),
+        duration_minutes: z.number().int().min(5).max(480).default(30).describe("Length of the Google Calendar event"),
+        add_to_google_calendar: z.boolean().default(true).describe("false: don't put a timed task on Google Calendar"),
       }),
     },
-    ({ title, category, priority, due_date }) =>
+    ({ title, category, priority, due_date, level, due_time, duration_minutes, add_to_google_calendar }) =>
       run(async () => {
+        if (due_time && !due_date) throw new Error("due_time needs a due_date.");
         const cat = await findCategory(db, category);
-        return must(await db.from("tasks").insert({ title, category_id: cat.id, priority, due_date: due_date ?? null }).select().single());
+        const w = onAdd({ synced: Boolean(cat.sheet_goal), level });
+        const row: Record<string, unknown> = { title, category_id: cat.id, priority, due_date: due_date ?? null };
+        let note = w.note;
+        let r = await db.from("tasks").insert(w.value === undefined ? row : { ...row, done_full: w.value }).select().single();
+        if (w.value !== undefined && missingColumn(r.error)) {
+          r = await db.from("tasks").insert(row).select().single();
+          note = "Saved without a level: run supabase/sheet-sync.sql again in the Supabase SQL editor to keep levels.";
+        }
+        const { done_full, ...task } = must(r) as Task;
+        const out: Record<string, unknown> = { ...task, category: cat.name, level: levelOf(done_full), ...(note && { note }) };
+        if (due_date && due_time && add_to_google_calendar) {
+          const [tz, start] = [await timezone(db), await instant(db, `${due_date}T${due_time}`)];
+          out.google_calendar = await toCalendar({
+            title,
+            description: `Cadence to-do · ${cat.name}`,
+            start,
+            end: new Date(Date.parse(start) + duration_minutes * 6e4).toISOString(),
+            timeZone: tz,
+            source: `task:${task.id}`,
+          });
+        }
+        return out;
       }),
   );
 
@@ -274,27 +338,47 @@ export function cadenceServer(db: Db): McpServer {
     {
       title: "Complete a task",
       description:
-        "Mark a to-do done (it then counts toward the day, like ticking it off in Cadence). If its category syncs to the Google Sheet, say whether the user finished it (full: true, logged as a Full session) or did part of it (full: false, Minimum). Ask the user if you can't tell.",
+        "Mark a to-do done (it then counts toward the day), saved exactly as ticking it off in Cadence. If its category syncs to the Google Sheet, give level: \"full\" if the user finished it (logged as a Full session), \"minimum\" if they did part of it. Ask the user if you can't tell. Left out, the level the task was added with stands, else it logs as Minimum unless the day's minutes reach Full. On an already-done task, level corrects how it was logged. Doesn't touch Google Calendar, like the app.",
       inputSchema: z.object({
         task_id: z.string(),
-        full: z.boolean().optional().describe("For Sheet-synced categories: true = finished (Full), false = did part (Minimum)"),
+        level: levelParam.optional().describe("For Sheet-synced categories: full = finished, minimum = did part"),
+        full: z.boolean().optional().describe("Deprecated, use level. true = full, false = minimum"),
       }),
       annotations: { idempotentHint: true },
     },
-    ({ task_id, full }) =>
+    ({ task_id, level, full }) =>
       run(async () => {
-        const rows = must(await db.from("tasks").select("id, done_at").eq("id", task_id)) as Task[];
+        const want = requested(level, full);
+        const pick = (cols: string) => db.from("tasks").select(cols).eq("id", task_id);
+        let r = await pick("id, category_id, done_at, done_full");
+        const hasLevels = !missingColumn(r.error);
+        if (!hasLevels) r = await pick("id, category_id, done_at"); // sheet-sync.sql not run (again) yet
+        const rows = must(r) as unknown as Task[];
         if (!rows.length) throw new Error(`No task ${task_id}.`);
-        if (rows[0].done_at) return { ...rows[0], note: "already done" };
+        const t = rows[0];
+        const cats = must(await db.from("categories").select("*").eq("id", t.category_id)) as Category[];
+        const w = onComplete({ synced: Boolean(cats[0]?.sheet_goal), level: want, stored: t.done_full });
+        let note = w.note;
+        if (w.value !== undefined && !hasLevels) {
+          w.value = undefined;
+          note = "Saved without a level: run supabase/sheet-sync.sql again in the Supabase SQL editor to keep levels.";
+        }
         const now = new Date().toISOString();
-        return must(
+        if (t.done_at) {
+          // Already done: only a level change is written (the Sheet re-logs the day).
+          if (!want || w.value === undefined) return { id: t.id, done_at: t.done_at, level: levelOf(t.done_full), note: note ?? "already done" };
+          const row = must(await db.from("tasks").update({ done_full: w.value, updated_at: now }).eq("id", task_id).select().single()) as Task;
+          return { id: row.id, done_at: row.done_at, level: levelOf(row.done_full), note: "already done; level updated" };
+        }
+        const { done_full, ...row } = must(
           await db
             .from("tasks")
-            .update({ done_at: now, updated_at: now, ...(full !== undefined && { done_full: full }) })
+            .update({ done_at: now, updated_at: now, ...(w.value !== undefined && { done_full: w.value }) })
             .eq("id", task_id)
             .select()
             .single(),
-        );
+        ) as Task;
+        return { ...row, level: levelOf(done_full), ...(note && { note }) };
       }),
   );
 
@@ -303,16 +387,17 @@ export function cadenceServer(db: Db): McpServer {
     {
       title: "Plan a session",
       description:
-        "Put a timeblock for a category on the Week page. Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone (see list_categories). Optionally assign tasks; their minutes are split when the session starts. Discord reminders, if set up, cover it like any other block.",
+        "Put a timeblock for a category on the Week page. Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone (see list_categories). Optionally assign tasks; their minutes are split when the session starts. Discord reminders, if set up, cover it like any other block. It also goes on the user's primary Google Calendar if they connected it in Settings (add_to_google_calendar: false to skip): the result's google_calendar has the event id and link, or why it couldn't be added; the session is saved either way. Moving or deleting the block later in Cadence doesn't change that event.",
       inputSchema: z.object({
         category: z.string().describe("Category id or name"),
         starts_at: z.string(),
         ends_at: z.string(),
         label: z.string().max(80).optional(),
         task_ids: z.array(z.string()).max(8).optional(),
+        add_to_google_calendar: z.boolean().default(true),
       }),
     },
-    ({ category, starts_at, ends_at, label, task_ids }) =>
+    ({ category, starts_at, ends_at, label, task_ids, add_to_google_calendar }) =>
       run(async () => {
         const cat = await findCategory(db, category);
         const [s, e] = [await instant(db, starts_at), await instant(db, ends_at)];
@@ -324,13 +409,31 @@ export function cadenceServer(db: Db): McpServer {
         const overlaps = must(
           await db.from("planned_sessions").select("id, starts_at, ends_at, status").lt("starts_at", e).gt("ends_at", s).not("status", "in", "(skipped,missed)"),
         ) as PlannedSession[];
-        const row = must(await db.from("planned_sessions").insert({ category_id: cat.id, starts_at: s, ends_at: e, label: label ?? "", plan }).select().single());
+        let row = must(await db.from("planned_sessions").insert({ category_id: cat.id, starts_at: s, ends_at: e, label: label ?? "", plan }).select().single()) as PlannedSession;
         const tz = await timezone(db);
+        let google_calendar: Record<string, unknown> | undefined;
+        if (add_to_google_calendar) {
+          google_calendar = await toCalendar({
+            title: label || cat.name,
+            description: ["Planned in Cadence", ...tasks.map((t) => `• ${t.title}`)].join("\n"),
+            start: s,
+            end: e,
+            timeZone: tz,
+            source: `planned_session:${row.id}`,
+          });
+          // Kept on the block so the Week page doesn't show it twice. Projects without the column (google.sql not re-run) skip it.
+          if (typeof google_calendar.event_id === "string") {
+            const u = await db.from("planned_sessions").update({ google_event_id: google_calendar.event_id }).eq("id", row.id).select().single();
+            if (!u.error) row = u.data as PlannedSession;
+            else if (!missingColumn(u.error, "google_event_id")) console.error("Saving google_event_id failed", u.error);
+          }
+        }
         return {
           planned: row,
           starts: localTime(tz, s),
           ends: localTime(tz, e),
           ...(overlaps.length ? { warning: `Overlaps ${overlaps.length} other planned session(s): ${overlaps.map((o) => localTime(tz, o.starts_at)).join(", ")}` } : {}),
+          ...(google_calendar && { google_calendar }),
         };
       }),
   );
