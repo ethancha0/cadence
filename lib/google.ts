@@ -1,5 +1,6 @@
 // Server-only: Google Calendar over OAuth (Settings → Connect Google Calendar).
-// Read-only scopes: Cadence lists your calendars and reads event titles and times, and never writes.
+// Cadence lists your calendars and reads event titles and times. It writes only events you confirm from quick capture
+// on the Tasks page, to your primary calendar.
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { CalEvent } from "./types";
 
@@ -9,7 +10,10 @@ const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET ?? "";
 /** Without both env vars Settings hides the Connect button and the iCal addresses still work. */
 export const googleConfigured = Boolean(CLIENT_ID && CLIENT_SECRET);
 
-const SCOPES = ["https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly"];
+const LIST = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+// Read and write events. Connections made before quick capture hold calendar.events.readonly and keep reading with it.
+const EVENTS = "https://www.googleapis.com/auth/calendar.events";
+const SCOPES = [LIST, EVENTS];
 const API = "https://www.googleapis.com/calendar/v3";
 const TIMEOUT_MS = 10_000;
 
@@ -203,4 +207,39 @@ export async function calendarEvents(tok: string, googleId: string, feedId: stri
     });
   }
   return out;
+}
+
+export interface NewEvent {
+  title: string;
+  location: string | null;
+  /** Timed: local "YYYY-MM-DDTHH:MM" plus the IANA zone. All day: "YYYY-MM-DD", end exclusive. */
+  start: string;
+  end: string;
+  allDay: boolean;
+  timeZone: string;
+}
+
+/** Adds an event to the account's primary calendar. Returns its link in Google Calendar. */
+export async function insertEvent(tok: string, e: NewEvent): Promise<string | null> {
+  const when = (v: string) => (e.allDay ? { date: v } : { dateTime: `${v}:00`, timeZone: e.timeZone });
+  const res = await fetch(`${API}/calendars/primary/events?fields=id,htmlLink`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ summary: e.title, ...(e.location && { location: e.location }), start: when(e.start), end: when(e.end) }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (res.ok) return ((await res.json()) as { htmlLink?: string }).htmlLink ?? null;
+  const body = await res.text().catch(() => "");
+  if (res.status === 401) throw new GoogleError("Google access was revoked. Reconnect in Settings.");
+  // Connected before quick capture: the grant only allows reading.
+  if (res.status === 403 && /insufficient|PERMISSION|scope/i.test(body)) {
+    throw new GoogleError("Cadence can only read your calendar so far. Reconnect Google Calendar in Settings to let it add events.", "read-only");
+  }
+  if (res.status === 403 && /accessNotConfigured|SERVICE_DISABLED/.test(body)) {
+    throw new GoogleError("The Google Calendar API is turned off in your Google Cloud project. Enable it, then connect again.", "api-off");
+  }
+  if (res.status === 400) throw new GoogleError("Google didn't accept that event's date or time.");
+  console.error(`Google ${res.status} on insert:`, body.slice(0, 500));
+  throw new GoogleError(`Google answered ${res.status}`);
 }

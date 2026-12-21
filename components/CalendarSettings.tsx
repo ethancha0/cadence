@@ -91,10 +91,18 @@ function GoogleCalendars({ feeds, save }: { feeds: CalendarFeed[]; save: (calend
         <>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--space-3)", flexWrap: "wrap" }}>
             <span className="small">Google Calendar: {status.email}</span>
-            <button className="btn btn-secondary" onClick={onDisconnect} disabled={busy}>
-              Disconnect
-            </button>
+            <span style={{ display: "inline-flex", gap: "var(--space-2)" }}>
+              <a className="btn btn-ghost" href="/api/google/connect" title="Connect again, for example to let quick capture add events">
+                Reconnect
+              </a>
+              <button className="btn btn-secondary" onClick={onDisconnect} disabled={busy}>
+                Disconnect
+              </button>
+            </span>
           </div>
+          <p className="xsmall text-muted" style={{ margin: 0 }}>
+            Connected before quick capture? Reconnect once so Cadence can add the events you confirm on the Tasks page.
+          </p>
           {google.map((f) => (
             <div key={f.id} className="cal-feed" style={{ gridTemplateColumns: "minmax(0, 1fr)" }}>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
@@ -151,7 +159,7 @@ export function CalendarSettings() {
       <section>
         <h6>Calendars</h6>
         <p className="text-muted small">
-          Events from your calendars show in colour on the Week page. Cadence only reads them and never changes your calendar.
+          Events from your calendars show in colour on the Week page. Cadence adds an event to your Google Calendar only when you confirm one from quick capture on the Tasks page, and never changes or deletes existing events.
         </p>
         {mode === "local" ? (
           <>

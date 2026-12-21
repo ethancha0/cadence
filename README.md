@@ -30,10 +30,10 @@ New accounts start empty, so add your categories at the bottom of the **Tasks** 
 
 ### Calendars on the Week page
 
-**Connect Google Calendar (recommended).** Settings → Calendars → *Connect Google Calendar* imports every calendar in your Google account, each with an on/off switch and a colour. Calendars you add to Google later show up on their own the next time you open Week or Settings. Cadence asks only for read-only access (your calendar list and events) and never writes. One-time setup:
+**Connect Google Calendar (recommended).** Settings → Calendars → *Connect Google Calendar* imports every calendar in your Google account, each with an on/off switch and a colour. Calendars you add to Google later show up on their own the next time you open Week or Settings. Cadence asks to read your calendar list and to read and add events. It adds an event only when you confirm one from quick capture on the Tasks page, and never changes or deletes existing events. One-time setup:
 
 1. In [Google Cloud Console](https://console.cloud.google.com), create a project (or pick one), then **APIs & Services → Library → Google Calendar API → Enable**.
-2. **Google Auth Platform** (the OAuth consent screen): *Branding*: app name "Cadence" and your email. *Audience*: External, and add your Google address under *Test users*. *Data Access → Add or remove scopes*: add `.../auth/calendar.calendarlist.readonly` and `.../auth/calendar.events.readonly`.
+2. **Google Auth Platform** (the OAuth consent screen): *Branding*: app name "Cadence" and your email. *Audience*: External, and add your Google address under *Test users*. *Data Access → Add or remove scopes*: add `.../auth/calendar.calendarlist.readonly` and `.../auth/calendar.events`. (If you set this up before quick capture with `calendar.events.readonly`, add `calendar.events` here, then click **Reconnect** in Cadence's Settings → Calendars.)
 3. *Audience → Publish app*. While the app is in *Testing*, Google expires its sign-ins after 7 days and you'd have to reconnect every week. Publishing without verification is fine for personal use: Google shows a "Google hasn't verified this app" screen when you connect, and you continue through *Advanced → Go to Cadence*.
 4. *Clients → Create client → Web application*. Under **Authorized redirect URIs** add `http://localhost:3000/api/google/callback`, plus `https://<your production origin>/api/google/callback` once you deploy.
 5. Put the client ID and secret in `.env.local` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (server-only: no `NEXT_PUBLIC_`), and in your host's environment variables when you deploy.
@@ -123,9 +123,19 @@ Add Cadence to Claude as a custom connector, and Claude can read your categories
 
 Try "What's on my plate this week?" or "Plan 45 minutes of LeetCode tomorrow at 7pm". **Settings → Claude connector** lists connected apps, with **Disconnect** for each. Function logs are under **Edge Functions → cadence-mcp → Logs**.
 
+### Quick capture
+
+The box at the top of the **Tasks** page turns a typed note or a voice memo into suggested to-dos and calendar events. Type "dinner with Julia 7pm Thursday at Pho 79, finish resume by Friday" and press Enter, or click the microphone and talk. Claude reads the note and decides, for each thing in it, whether it is a **task** (something to do, maybe with a due date) or an **event** (something at a time). Each suggestion is a card you can edit: task title, category, priority and due date; event title, time and location. **Nothing is saved until you click Add** on a card (or **Add all**). Tasks go to your to-do list; events go to your primary Google Calendar. Without Google Calendar connected, event cards offer **Make it a task** instead.
+
+1. **Claude API key.** Create one at [platform.claude.com](https://platform.claude.com) (**API keys**), and put it in `.env.local` as `ANTHROPIC_API_KEY` and in your host's environment variables (server-only: no `NEXT_PUBLIC_`). Only signed-in users can call `/api/capture`, so nobody else can spend it. It uses Claude Opus 5.5 at low effort: roughly a cent or two per capture. Without the key, the box says quick capture isn't set up and the rest of the app works as before.
+2. **Voice memos.** Run [`supabase/capture.sql`](supabase/capture.sql) in the SQL editor (safe to re-run). It creates the `memos` table and a private Storage bucket, `memos`, where each user can only reach their own folder. Recordings are kept for 7 days, with their transcript, under **Voice memos** on the Tasks page (play, suggest again, delete). Older ones are deleted, file and row, the next time you open the Tasks page.
+3. **Events.** Connect Google Calendar (above). If you connected before quick capture, add the `calendar.events` scope and click **Reconnect** in Settings → Calendars, or adding an event says Cadence can only read your calendar.
+
+Speech becomes text in the browser (the Web Speech API), so voice works in Chrome, Edge and Safari; Firefox records the memo but can't transcribe it, so type what you said. Chrome sends the audio to Google's speech service to transcribe it. Recordings stop after 5 minutes. In demo mode, quick capture works if the server has `ANTHROPIC_API_KEY`, recordings aren't kept, and events can only become tasks. Demo mode has no sign-in, so anyone who can open it can spend the key: don't set the key on a public demo deployment.
+
 ## Deploy (Vercel or Netlify, free tier)
 
-Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (and `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` if you use Connect Google Calendar) as environment variables, and deploy. Then update the Supabase Site URL and redirect URL (step 4) to the deployed origin, and add the deployed `/api/google/callback` to the Google OAuth client's redirect URIs.
+Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (and `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` if you use Connect Google Calendar, and `ANTHROPIC_API_KEY` for quick capture) as environment variables, and deploy. Then update the Supabase Site URL and redirect URL (step 4) to the deployed origin, and add the deployed `/api/google/callback` to the Google OAuth client's redirect URIs.
 
 **Free-tier caveat:** Supabase pauses free projects after about a week with no activity. While paused, the app can't load data (and the Claude connector and Sheet sync don't run). Resume the project from the Supabase dashboard.
 
@@ -143,6 +153,8 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `npm test` runs the row logic's tests. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
+| `components/Capture.tsx`, `app/api/capture/route.ts`, `lib/capture.ts` | Quick capture: the box, voice recording and suggestion cards; the route that asks Claude for structured suggestions and checks them; the shared types and date helpers. |
+| `app/api/google/events/route.ts` | Adds one confirmed event to the primary Google Calendar (`insertEvent` in `lib/google.ts`). |
 | `proxy.ts` | Next 16's middleware: refreshes the Supabase session and redirects signed-out visitors to `/login`. |
 | `components/DesktopOverlay.tsx` | The desktop overlay at `/overlay`: current block, session, last note and tasks in one small panel. |
 | `desktop/` | The Electron shell that pins `/overlay` to the top-right of your screen. |
