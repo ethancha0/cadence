@@ -57,5 +57,5 @@ Out of scope unless asked: Google OAuth / writing back to Google Calendar, `/day
 ## Ground rules
 
 - Read `AGENTS.md`: Next 16 differs from what you know. Docs are in `node_modules/next/dist/docs/`.
-- Keep demo mode working, and keep the two lockfiles in step (`npm install`, then `pnpm install --lockfile-only`).
-- Before pushing: `npm run lint` and `npm run build`.
+- Keep demo mode working. The app uses pnpm (`pnpm-lock.yaml` is its only lockfile; Vercel installs from it with a frozen lockfile).
+- Before pushing: `pnpm lint` and `pnpm build`.
