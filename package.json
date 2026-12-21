@@ -8,16 +8,19 @@
     "start": "next start",
     "lint": "eslint",
     "desktop": "npm --prefix desktop start",
-    "desktop:build": "npm --prefix desktop run build"
+    "desktop:build": "npm --prefix desktop run build",
+    "test": "node --test \"supabase/functions/**/*.test.ts\""
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.23.0",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.117.2",
     "ical.js": "^2.2.1",
     "lucide-react": "^1.52.0",
     "next": "16.3.8",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

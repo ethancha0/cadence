@@ -3,6 +3,7 @@
 import { Calendar, Check, ChevronDown, Plus, X } from "lucide-react";
 import { type CSSProperties, useMemo, useRef, useState } from "react";
 import { ColorPick } from "@/components/CalendarSettings";
+import { Capture } from "@/components/Capture";
 import { useNewTask } from "@/components/useNewTask";
 import { categoryColor } from "@/lib/calendar";
 import { byDueThenCategory, dueLabel, dueMargin, dueSoon, isoDate, PRIO_LABEL } from "@/lib/format";
@@ -128,6 +129,7 @@ export default function TasksPage() {
 
       <div className="tasks-body">
         <div className="tl">
+          <Capture />
           <div className="qa">
             <label htmlFor="nt-title" className="sr-only">
               New task

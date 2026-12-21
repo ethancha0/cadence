@@ -1,7 +1,7 @@
 // The split algorithm. Pure, with no app imports beyond formatting, so the Phase 2
 // MCP server's `suggest_split` tool can share it.
-import { daysUntil, dueLabel, PRIO_RANK } from "./format";
-import type { Priority } from "./types";
+import { daysUntil, dueLabel, PRIO_RANK } from "./format.ts";
+import type { Priority } from "./types.ts";
 
 export interface SplitTask {
   id: string;
