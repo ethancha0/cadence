@@ -118,11 +118,13 @@ export function DesktopOverlay() {
 }
 
 function Running({ live, onCollapse }: { live: Live; onCollapse: () => void }) {
-  const { catName, task, lastNote, setTaskDone, pause, resume, endBlock } = useStore();
+  const { catName, sheetGoal, task, lastNote, setTaskDone, pause, resume, endBlock } = useStore();
   const b = live.block;
   const { running, now, remaining, progress } = useBlockClock(b);
   const t = task(b.task_id);
   const done = Boolean(t?.done_at);
+  const goal = t ? sheetGoal(t.category_id) : null;
+  const [asking, setAsking] = useState(false); // Full or Minimum, for a task whose category syncs to the Sheet
   const cat = catName(b.category_id);
   const note = lastNote(b.category_id);
   const after = live.blocks.slice(live.index + 1).reduce((a, x) => a + x.planned_minutes * 60, 0);
@@ -162,7 +164,7 @@ function Running({ live, onCollapse }: { live: Live; onCollapse: () => void }) {
             {running ? <Pause size={13} /> : <Play size={13} />}
             {running ? "Pause" : "Resume"}
           </button>
-          <button className="ov-btn" aria-pressed={done} onClick={() => t && setTaskDone(t.id, !done)} disabled={!t}>
+          <button className="ov-btn" aria-pressed={done} onClick={() => t && (!done && goal ? setAsking(true) : setTaskDone(t.id, !done))} disabled={!t}>
             <Check size={13} strokeWidth={2.5} />
             {done ? "Done" : "Mark done"}
           </button>
@@ -171,6 +173,16 @@ function Running({ live, onCollapse }: { live: Live; onCollapse: () => void }) {
             End
           </button>
         </div>
+        {asking && t && goal && !done && (
+          <OvDoneChoice
+            goal={goal}
+            onPick={(full) => {
+              setAsking(false);
+              setTaskDone(t.id, true, full);
+            }}
+            onCancel={() => setAsking(false)}
+          />
+        )}
       </section>
 
       <section className="ov-pad ov-rule ov-session">
@@ -271,7 +283,8 @@ function HardStop({ live }: { live: Live }) {
 
   const go = () => {
     if (needsNotes || needsDone) return;
-    if (t && done !== null && done !== Boolean(t.done_at)) setTaskDone(t.id, done);
+    // Finished = a Full day in the Sheet; not yet = the block's minutes decide.
+    if (t && done !== null && done !== Boolean(t.done_at)) setTaskDone(t.id, done, done || undefined);
     const ended = finishBlock(pro, delta, over);
     if (ended) openApp(`/summary/${ended}`);
   };
@@ -393,8 +406,9 @@ const TASK_ROW_PX = 48;
  * Shows about `rows` rows and scrolls the rest; a half row hints that there's more.
  */
 function TaskList({ rows }: { rows: number }) {
-  const { data, live, cat, catName, setTaskDone } = useStore();
+  const { data, live, cat, catName, sheetGoal, setTaskDone } = useStore();
   const [open, setOpen] = useState(true);
+  const [asking, setAsking] = useState<string | null>(null); // a task whose category syncs to the Sheet: Full or Minimum?
 
   const tasks = useMemo(() => {
     const today = isoDate();
@@ -425,21 +439,56 @@ function TaskList({ rows }: { rows: number }) {
           {!tasks.length && <p className="ov-pad ov-muted xsmall">No open tasks.</p>}
           {tasks.map((t) => {
             const badge = t.done_at ? null : t.id === nowId ? "Now" : t.id === nextId ? "Next" : null;
+            const goal = sheetGoal(t.category_id);
             return (
-              <label key={t.id} className="ov-task" data-now={badge === "Now" ? "" : undefined}>
-                <input type="checkbox" checked={Boolean(t.done_at)} onChange={() => setTaskDone(t.id, !t.done_at)} />
-                <span className="ov-task-text">
-                  <span data-done={t.done_at ? "" : undefined}>{t.title}</span>
-                  <span className="ov-muted">
-                    {catName(t.category_id)} · {dueLabel(t.due_date).split(" · ")[0]} · {PRIO_LABEL[t.priority]}
+              <div key={t.id}>
+                <label className="ov-task" data-now={badge === "Now" ? "" : undefined}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(t.done_at)}
+                    onChange={() => (!t.done_at && goal ? setAsking(t.id) : setTaskDone(t.id, !t.done_at))}
+                  />
+                  <span className="ov-task-text">
+                    <span data-done={t.done_at ? "" : undefined}>{t.title}</span>
+                    <span className="ov-muted">
+                      {catName(t.category_id)} · {dueLabel(t.due_date).split(" · ")[0]} · {PRIO_LABEL[t.priority]}
+                    </span>
                   </span>
-                </span>
-                {badge && <span className="ov-kicker ov-accent">{badge}</span>}
-              </label>
+                  {badge && <span className="ov-kicker ov-accent">{badge}</span>}
+                </label>
+                {asking === t.id && goal && !t.done_at && (
+                  <OvDoneChoice
+                    goal={goal}
+                    onPick={(full) => {
+                      setAsking(null);
+                      setTaskDone(t.id, true, full);
+                    }}
+                    onCancel={() => setAsking(null)}
+                  />
+                )}
+              </div>
             );
           })}
         </div>
       )}
     </section>
+  );
+}
+
+/** The overlay's version of DoneChoice: finished (Full in the Sheet) or did part (Minimum). Both mark the task done. */
+function OvDoneChoice({ goal, onPick, onCancel }: { goal: string; onPick: (full: boolean) => void; onCancel: () => void }) {
+  return (
+    <div className="ov-actions ov-choice" role="group" aria-label={`Log to ${goal} as`} onKeyDown={(e) => e.key === "Escape" && onCancel()}>
+      <span className="ov-muted xsmall">{goal}:</span>
+      <button className="ov-btn" onClick={() => onPick(true)} autoFocus>
+        Full
+      </button>
+      <button className="ov-btn" onClick={() => onPick(false)}>
+        Minimum
+      </button>
+      <button className="ov-btn" onClick={onCancel} aria-label="Cancel">
+        ✕
+      </button>
+    </div>
   );
 }

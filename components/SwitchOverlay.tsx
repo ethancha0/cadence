@@ -42,7 +42,7 @@ export function SwitchOverlay() {
 }
 
 function Overlay({ live }: { live: Live }) {
-  const { catName, task, lastNote, pinnedFor, settings, finishBlock, setTaskDone } = useStore();
+  const { cat, catName, task, lastNote, pinnedFor, settings, finishBlock, setTaskDone } = useStore();
   const router = useRouter();
   const b = live.block;
   const t = task(b.task_id);
@@ -86,10 +86,15 @@ function Overlay({ live }: { live: Live }) {
   const nb = live.next;
   const nextNote = nb ? lastNote(nb.category_id) : null;
   const title = t?.title ?? b.task_title;
+  const c = t ? cat(t.category_id) : undefined;
+  const sheetHint = c?.sheet_goal
+    ? `For the Sheet: “Yes” logs a Full ${c.sheet_goal} day. “Not yet” logs today's minutes${c.sheet_full_minutes != null ? `, Full from ${c.sheet_full_minutes} min` : ""}.`
+    : null;
 
   const go = () => {
     if (blocked) return;
-    if (t && draft.done !== null && draft.done !== Boolean(t.done_at)) setTaskDone(t.id, draft.done);
+    // Finished = a Full day in the Sheet; not yet = the block's minutes decide.
+    if (t && draft.done !== null && draft.done !== Boolean(t.done_at)) setTaskDone(t.id, draft.done, draft.done || undefined);
     const extra = draft.extra === null ? swSeconds(draft.sw) : extraSec;
     const endedSession = finishBlock(pro, delta, extra);
     try {
@@ -168,6 +173,7 @@ function Overlay({ live }: { live: Live }) {
                 Not yet, keep it on my list
               </label>
             </div>
+            {sheetHint && <p className="xsmall text-muted" style={{ margin: "6px 0 0" }}>{sheetHint}</p>}
           </div>
         )}
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: "var(--space-4)", position: "relative" }}>

@@ -214,6 +214,8 @@ function useStoreValue({ poll }: StoreOptions = {}) {
       live,
       cat: (id: string): Category | undefined => catById.get(id),
       catName: (id: string) => catById.get(id)?.name ?? "Unknown category",
+      /** The Sheet goal a category logs to, or null when it isn't synced. */
+      sheetGoal: (id: string): string | null => catById.get(id)?.sheet_goal || null,
       task: (id: string | null): Task | undefined => (id ? taskById.get(id) : undefined),
       blocksOf: (sessionId: string) => blocksBySession.get(sessionId) ?? [],
       sessionAlloc,
@@ -251,12 +253,25 @@ function useStoreValue({ poll }: StoreOptions = {}) {
     [add],
   );
 
+  /** `full` says how the Sheet logs it (Full or Minimum); it's kept only for tasks in a category that syncs to the Sheet. */
   const setTaskDone = useCallback(
-    (id: string, done: boolean) => {
-      void patch("tasks", id, { done_at: done ? nowIso() : null, updated_at: nowIso() });
+    (id: string, done: boolean, full?: boolean) => {
+      const t = data.tasks.find((x) => x.id === id);
+      const synced = Boolean(t && data.categories.find((c) => c.id === t.category_id)?.sheet_goal);
+      const base = { done_at: done ? nowIso() : null, updated_at: nowIso() };
+      const level = done && synced && full !== undefined ? full : null;
+      // Only write done_full when it changes, so projects that haven't re-run supabase/sheet-sync.sql keep working.
+      const p = level !== (t?.done_full ?? null) ? { ...base, done_full: level } : base;
+      setData((d) => ({ ...d, tasks: d.tasks.map((r) => (r.id === id ? { ...r, ...p } : r)) }));
+      void track(
+        backend!.update("tasks", id, p).catch((e: { code?: string; message?: string }) => {
+          if ("done_full" in p && (e.code === "PGRST204" || /done_full/.test(e.message ?? ""))) return backend!.update("tasks", id, base);
+          throw e;
+        }),
+      );
       if (done) setPlan((p) => ({ ...p, selected: p.selected.filter((x) => x !== id), overrides: {} }));
     },
-    [patch],
+    [backend, track, data.tasks, data.categories],
   );
 
   const deleteTask = useCallback(

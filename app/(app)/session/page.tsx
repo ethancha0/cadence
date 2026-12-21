@@ -3,17 +3,19 @@
 import { Check, Pause, Play } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
+import { DoneChoice } from "@/components/DoneChoice";
 import { PinnedLines, ProDelta } from "@/components/notes";
 import { clock, pad2, shortDate } from "@/lib/format";
 import { elapsedSeconds, useNow, useStore } from "@/lib/store";
 import type { QuickNote } from "@/lib/types";
 
 export default function ActivePage() {
-  const { ready, live, catName, task, lastNote, pinnedFor, pause, resume, endBlock, addQuickNote, setTaskDone } = useStore();
+  const { ready, live, catName, sheetGoal, task, lastNote, pinnedFor, pause, resume, endBlock, addQuickNote, setTaskDone } = useStore();
   const running = Boolean(live && live.phase === "run" && live.block.resumed_at);
   const now = useNow(running);
   const [kind, setKind] = useState<QuickNote["kind"]>("pro");
   const [text, setText] = useState("");
+  const [asking, setAsking] = useState(false); // Full or Minimum, for a task whose category syncs to the Sheet
 
   if (!ready) return <p className="text-muted">Loading…</p>;
   if (!live) {
@@ -33,6 +35,7 @@ export default function ActivePage() {
   const planned = b.planned_minutes * 60;
   const remaining = live.phase === "switch" ? 0 : Math.max(0, planned - elapsedSeconds(b, now));
   const note = lastNote(b.category_id);
+  const goal = t ? sheetGoal(t.category_id) : null;
 
   const addQuick = () => {
     const v = text.trim();
@@ -70,7 +73,7 @@ export default function ActivePage() {
               {running ? <Pause size={14} /> : <Play size={14} />}
               {running ? "Pause" : "Resume"}
             </button>
-            <button className="btn btn-secondary" onClick={() => t && setTaskDone(t.id, !done)} disabled={!t}>
+            <button className="btn btn-secondary" onClick={() => t && (!done && goal ? setAsking(true) : setTaskDone(t.id, !done))} disabled={!t}>
               <Check size={14} strokeWidth={2.5} />
               {done ? "Marked done" : "Mark task done"}
             </button>
@@ -78,6 +81,17 @@ export default function ActivePage() {
               End block early
             </button>
           </div>
+          {asking && t && goal && !done && (
+            <DoneChoice
+              goal={goal}
+              title={t.title}
+              onPick={(full) => {
+                setAsking(false);
+                setTaskDone(t.id, true, full);
+              }}
+              onCancel={() => setAsking(false)}
+            />
+          )}
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-4)" }}>
           <span className="card-kicker">

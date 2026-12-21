@@ -21,6 +21,8 @@ create extension if not exists pg_net;
 
 alter table categories add column if not exists sheet_goal text check (sheet_goal is null or length(sheet_goal) between 1 and 100);
 alter table categories add column if not exists sheet_full_minutes int check (sheet_full_minutes between 0 and 1440);
+-- How a done task in a synced category is logged: true = Full (finished it), false = Minimum (did part), null = not asked.
+alter table tasks add column if not exists done_full boolean;
 alter table day_settings add column if not exists sheet_id text check (sheet_id ~ '^[A-Za-z0-9_-]{20,100}$');
 
 create table if not exists sheet_sync (
@@ -129,7 +131,7 @@ begin
     perform cadence_sheet_mark(old.user_id, old.category_id, old.done_at);
   end if;
   if new.done_at is not null and (tg_op = 'INSERT' or old.done_at is distinct from new.done_at
-      or old.category_id <> new.category_id or old.title <> new.title) then
+      or old.category_id <> new.category_id or old.title <> new.title or old.done_full is distinct from new.done_full) then
     perform cadence_sheet_mark(new.user_id, new.category_id, new.done_at);
   end if;
   return null;
@@ -172,7 +174,7 @@ language sql stable security definer set search_path = public as $$
     where b.user_id = uid and b.category_id in (select id from cats) and b.ended_at is not null
       and (coalesce(b.started_at, b.ended_at) at time zone tz.z)::date = d
   ), done as (
-    select t.title, t.done_at from tasks t, tz
+    select t.title, t.done_at, t.done_full from tasks t, tz
     where t.user_id = uid and t.category_id in (select id from cats) and t.done_at is not null
       and (t.done_at at time zone tz.z)::date = d
   ), skips as (
@@ -188,6 +190,7 @@ language sql stable security definer set search_path = public as $$
     select
       coalesce(round((select sum(spent_seconds) from blocks) / 60.0)::int, 0) as minutes,
       exists (select 1 from done) as any_done,
+      exists (select 1 from done where done_full) as any_full,
       exists (select 1 from skips) as any_skip,
       (select min(sheet_full_minutes) from cats) as full_at
   ), span as (
@@ -199,6 +202,7 @@ language sql stable security definer set search_path = public as $$
     select min(starts_at), max(ends_at) from skips where not exists (select 1 from blocks) having count(*) > 0
   ), status as (
     select case
+      when any_full then 'Full' -- a task ticked as finished
       when (minutes >= 2 or any_done) and full_at is not null and minutes >= full_at then 'Full'
       when minutes >= 2 or any_done then 'Minimum'
       when any_skip then 'Skipped'

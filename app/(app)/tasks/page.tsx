@@ -4,6 +4,7 @@ import { Calendar, Check, ChevronDown, Plus, X } from "lucide-react";
 import { type CSSProperties, useMemo, useRef, useState } from "react";
 import { ColorPick } from "@/components/CalendarSettings";
 import { Capture } from "@/components/Capture";
+import { DoneChoice } from "@/components/DoneChoice";
 import { useNewTask } from "@/components/useNewTask";
 import { categoryColor } from "@/lib/calendar";
 import { byDueThenCategory, dueLabel, dueMargin, dueSoon, isoDate, PRIO_LABEL } from "@/lib/format";
@@ -36,13 +37,16 @@ interface RowProps {
   /** Later rows of a date group keep the margin cell, hidden, so the columns stay aligned. */
   showMargin: boolean;
   last: boolean;
-  cat: { name: string; color: CalColor };
-  onDone: (id: string, done: boolean) => void;
+  cat: { name: string; color: CalColor; goal: string | null };
+  onDone: (id: string, done: boolean, full?: boolean) => void;
   onDelete: (id: string) => void;
 }
 
 function TaskRow({ task: t, margin, showMargin, last, cat, onDone, onDelete }: RowProps) {
   const done = Boolean(t.done_at);
+  // Ticking a task whose category syncs to the Sheet asks whether it was Full or Minimum first.
+  const [asking, setAsking] = useState(false);
+  const tick = () => (!done && cat.goal ? setAsking(true) : onDone(t.id, !done));
   return (
     <div className={`tl-row${last ? " last" : ""}${done ? " done" : ""}`}>
       <div className={`tl-date${margin?.soon ? " soon" : ""}`} style={showMargin ? undefined : { visibility: "hidden" }} aria-hidden="true">
@@ -51,13 +55,17 @@ function TaskRow({ task: t, margin, showMargin, last, cat, onDone, onDelete }: R
       </div>
       <button
         className={`check${done ? " on" : ""}`}
-        onClick={() => onDone(t.id, !done)}
+        onClick={tick}
         aria-label={done ? `Mark "${t.title}" not done` : `Mark "${t.title}" done`}
         aria-pressed={done}
+        aria-expanded={cat.goal && !done ? asking : undefined}
       >
         {done && <Check size={12} strokeWidth={2.5} />}
       </button>
-      <span className="tl-title">{t.title}</span>
+      <span className="tl-title">
+        {t.title}
+        {done && t.done_full != null && cat.goal && <span className="tl-level"> · {t.done_full ? "Full" : "Minimum"}</span>}
+      </span>
       <span className="tl-cat">
         <span className="cat-chip" style={chipVars(cat.color)} title={cat.name}>
           {cat.name}
@@ -67,6 +75,19 @@ function TaskRow({ task: t, margin, showMargin, last, cat, onDone, onDelete }: R
       <button className="btn btn-ghost btn-icon tl-del" onClick={() => onDelete(t.id)} aria-label={`Delete "${t.title}"`}>
         <X size={14} />
       </button>
+      {asking && cat.goal && (
+        <div className="tl-choice">
+          <DoneChoice
+            goal={cat.goal}
+            title={t.title}
+            onPick={(full) => {
+              setAsking(false);
+              onDone(t.id, true, full);
+            }}
+            onCancel={() => setAsking(false)}
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -116,7 +137,7 @@ export default function TasksPage() {
   };
   const catOf = (t: Task) => {
     const a = view.active.get(t.category_id);
-    return { name: a?.c.name ?? "Unknown category", color: a?.color ?? "stone" };
+    return { name: a?.c.name ?? "Unknown category", color: a?.color ?? "stone", goal: a?.c.sheet_goal || null };
   };
   const rowProps = { onDone: setTaskDone, onDelete: deleteTask };
   const cidColor = view.active.get(nt.cid)?.color;

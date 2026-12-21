@@ -19,6 +19,8 @@ export interface Task {
   priority: Priority;
   due_date: string | null; // YYYY-MM-DD
   done_at: string | null;
+  /** How a done task in a Sheet-synced category is logged: true = Full, false = Minimum, null = not asked (Minimum). See supabase/sheet-sync.sql. */
+  done_full?: boolean | null;
   created_at: string;
   updated_at: string;
 }

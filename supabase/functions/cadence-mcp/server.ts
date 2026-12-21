@@ -273,17 +273,28 @@ export function cadenceServer(db: Db): McpServer {
     "complete_task",
     {
       title: "Complete a task",
-      description: "Mark a to-do done (it then counts toward the day, like ticking it off in Cadence).",
-      inputSchema: z.object({ task_id: z.string() }),
+      description:
+        "Mark a to-do done (it then counts toward the day, like ticking it off in Cadence). If its category syncs to the Google Sheet, say whether the user finished it (full: true, logged as a Full session) or did part of it (full: false, Minimum). Ask the user if you can't tell.",
+      inputSchema: z.object({
+        task_id: z.string(),
+        full: z.boolean().optional().describe("For Sheet-synced categories: true = finished (Full), false = did part (Minimum)"),
+      }),
       annotations: { idempotentHint: true },
     },
-    ({ task_id }) =>
+    ({ task_id, full }) =>
       run(async () => {
         const rows = must(await db.from("tasks").select("id, done_at").eq("id", task_id)) as Task[];
         if (!rows.length) throw new Error(`No task ${task_id}.`);
         if (rows[0].done_at) return { ...rows[0], note: "already done" };
         const now = new Date().toISOString();
-        return must(await db.from("tasks").update({ done_at: now, updated_at: now }).eq("id", task_id).select().single());
+        return must(
+          await db
+            .from("tasks")
+            .update({ done_at: now, updated_at: now, ...(full !== undefined && { done_full: full }) })
+            .eq("id", task_id)
+            .select()
+            .single(),
+        );
       }),
   );
 
