@@ -1,4 +1,4 @@
-import type { Priority, Task } from "./types";
+import type { Priority, Task } from "./types.ts";
 
 const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

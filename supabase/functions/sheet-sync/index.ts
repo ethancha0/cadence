@@ -6,7 +6,7 @@
 // Secrets (supabase secrets set …): CADENCE_SYNC_SECRET (same value as the Vault secret cadence_sheet_sync_secret)
 // and GOOGLE_SERVICE_ACCOUNT_JSON (the service account's JSON key; share the Sheet with its client_email as Editor).
 // Optional: CADENCE_SHEET_TAB (default "Tasks"), CADENCE_GOALS_RANGE (default "Goals!A2:A10").
-// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
+// SUPABASE_URL and the secret key (SUPABASE_SECRET_KEYS, or the legacy SUPABASE_SERVICE_ROLE_KEY) are provided by Supabase.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { accessToken, parseServiceAccount } from "../_shared/google-auth.ts";
 import { a1, type DaySummary, parseGoals, parseRows, placeRow, rowRequests } from "../_shared/sheet.ts";
@@ -77,12 +77,25 @@ async function writeDay(token: string, email: string, d: Due): Promise<{ row: nu
   return { row: place.row, note: `${place.how} row ${place.row}: ${s.status}` };
 }
 
+/** The new secret key if the project has one, else the legacy service_role key (both bypass RLS). */
+function serviceKey(): string {
+  try {
+    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}") as Record<string, string>;
+    if (keys.default) return keys.default;
+  } catch {
+    // Malformed: fall through to the legacy key.
+  }
+  const legacy = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!legacy) throw new Error("No secret key: Supabase sets SUPABASE_SECRET_KEYS or SUPABASE_SERVICE_ROLE_KEY for Edge Functions.");
+  return legacy;
+}
+
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response("POST only", { status: 405 });
   const secret = Deno.env.get("CADENCE_SYNC_SECRET");
   if (!secret || !sameSecret(req.headers.get("x-cadence-secret") ?? "", secret)) return new Response("Unauthorized", { status: 401 });
 
-  const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+  const db = createClient(Deno.env.get("SUPABASE_URL")!, serviceKey(), { auth: { persistSession: false } });
   const { data: who, error: leaseError } = await db.rpc("cadence_sheet_begin");
   if (leaseError) return Response.json({ error: leaseError.message }, { status: 500 });
   if (!who) return Response.json({ busy: true }); // another run is writing; it picks this day up too

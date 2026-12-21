@@ -93,17 +93,47 @@ One-time setup:
 
 Settings shows when Cadence last wrote, and any day it couldn't write with the reason (for example "No access to the Sheet: share it with …", or a goal that isn't in the Goals tab). Function logs are under **Edge Functions → sheet-sync → Logs**. In demo mode the section is disabled.
 
+### Claude connector
+
+Add Cadence to Claude as a custom connector, and Claude can read your categories, to-dos, planned sessions, minutes and notes, and add to them. It is a remote MCP server (the `cadence-mcp` Edge Function). Claude signs in through Supabase Auth's OAuth 2.1 server, which is in beta, and you approve it on Cadence's `/oauth/consent` page. Every tool runs as you, so row-level security limits Claude to your rows, as it does in the app. There are no tools to delete anything, start or end a session, or change settings.
+
+| Tool | What it does |
+| --- | --- |
+| `list_categories` | Categories with weekly goals and minutes this week, plus your timezone and today's date |
+| `list_tasks` | To-dos: open (sorted by due date, then priority), done, or all; optionally one category |
+| `list_planned_sessions` | Week timeblocks between two dates, with status and skip reasons |
+| `minutes_by_category` | Minutes worked per category between two dates |
+| `recent_notes` | Latest pro/delta notes, optionally one category |
+| `suggest_split` | Cadence's own split (`lib/split.ts`) of N minutes across tasks. It only suggests: nothing starts |
+| `add_task`, `complete_task` | Add a to-do, or tick one off. Ticking one off also counts toward the Google Sheet, like doing it in the app |
+| `add_planned_session` | Put a timeblock on the Week page. Times are read in your timezone; Claude is warned about overlaps |
+| `add_note` | File a pro and/or delta under a category, saved with source `claude` |
+
+1. **SQL.** Run [`supabase/connector.sql`](supabase/connector.sql) in the SQL editor (safe to re-run). It adds three small functions the tools call (your timezone, minutes per category for a date range, local time to instant), all running as the caller.
+2. **Asymmetric signing keys.** The function verifies Claude's token against your project's public keys, so the project has to sign tokens with an asymmetric key, not the legacy JWT secret. In **Project Settings → JWT Keys**, click **Migrate JWT secret**, then **Rotate keys** to the new standby key. Signed-in users stay signed in, because the old secret stays trusted. Don't revoke the legacy secret while anything still uses the legacy `anon` or `service_role` keys. Also check that **Project Settings → API Keys** has a publishable key. Supabase passes it to Edge Functions as `SUPABASE_PUBLISHABLE_KEYS`.
+3. **Turn on the OAuth server.** In **Authentication → OAuth Server**, enable it, set **Authorization Path** to `/oauth/consent`, and enable **dynamic client registration** so Claude can register itself. Supabase sends people to *Site URL* + that path, so *Site URL* (step 4 of Connect Supabase) must be where the app runs. With dynamic registration, any app can register, but it still needs you to sign in and click Allow.
+4. **Deploy the function** from the repo root (it bundles `lib/split.ts` and `lib/format.ts` with it):
+
+   ```bash
+   npx supabase functions deploy cadence-mcp --no-verify-jwt
+   ```
+
+   `--no-verify-jwt` lets Claude read the discovery document (`/functions/v1/cadence-mcp/oauth-protected-resource`) without a token. The function checks the token itself on every other request. It needs no secrets of its own.
+5. **In Claude**: **Settings → Connectors → Add custom connector**, and paste the address from Cadence's **Settings → Claude connector** (`https://<your-project-ref>.supabase.co/functions/v1/cadence-mcp`). Click **Connect**, sign in to Cadence if asked, and click **Allow**.
+
+Try "What's on my plate this week?" or "Plan 45 minutes of LeetCode tomorrow at 7pm". **Settings → Claude connector** lists connected apps, with **Disconnect** for each. Function logs are under **Edge Functions → cadence-mcp → Logs**.
+
 ## Deploy (Vercel or Netlify, free tier)
 
 Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (and `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` if you use Connect Google Calendar) as environment variables, and deploy. Then update the Supabase Site URL and redirect URL (step 4) to the deployed origin, and add the deployed `/api/google/callback` to the Google OAuth client's redirect URIs.
 
-**Free-tier caveat:** Supabase pauses free projects after about a week with no activity. While paused, the app can't load data (and the future Claude connector won't answer). Resume the project from the Supabase dashboard.
+**Free-tier caveat:** Supabase pauses free projects after about a week with no activity. While paused, the app can't load data (and the Claude connector and Sheet sync don't run). Resume the project from the Supabase dashboard.
 
 ## How it works
 
 | Where | What |
 | --- | --- |
-| `lib/split.ts` | The split algorithm (deadline urgency + priority + who got shorted last session). Pure, so the Phase 2 MCP server can reuse it. |
+| `lib/split.ts` | The split algorithm (deadline urgency + priority + who got shorted last session). Pure, so the Claude connector's `suggest_split` uses it too. |
 | `lib/store.tsx` | One client-side store: loads all data once, writes through to the backend, derives the live session, schedules the hard stop. |
 | `lib/backend.ts` | Supabase backend, plus a localStorage backend for demo mode. |
 | `components/SwitchOverlay.tsx` | The full-screen hard stop. Rendered from the root layout, so it appears on any page. |
@@ -111,6 +141,8 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `app/api/calendar/route.ts`, `lib/ical.ts` | Reads the user's iCal feeds server-side and expands recurring events for the requested range. |
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `npm test` runs the row logic's tests. |
+| `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
+| `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
 | `proxy.ts` | Next 16's middleware: refreshes the Supabase session and redirects signed-out visitors to `/login`. |
 | `components/DesktopOverlay.tsx` | The desktop overlay at `/overlay`: current block, session, last note and tasks in one small panel. |
 | `desktop/` | The Electron shell that pins `/overlay` to the top-right of your screen. |
@@ -137,7 +169,3 @@ To install it as an app instead, run `npm run desktop:build` on your Mac (after 
 - **Settings** come from environment variables: `CADENCE_URL` (default `http://localhost:3000` with `npm start`, production in the packaged app), `CADENCE_OVERLAY_TONE` (`dark` or `light`), `CADENCE_OVERLAY_OPACITY` (0.5–0.95 when hovered, default 0.72) and `CADENCE_OVERLAY_REST` (0.1–0.6 at rest, default 0.3).
 - **Sync:** a change shows up in every open window within a moment. Windows of the same app or browser tell each other after every save. Other devices come through Supabase Realtime, which needs the tables in the `supabase_realtime` publication: the last block of `supabase/schema.sql`. The overlay also re-checks every 15 seconds and on focus. Before a block's hard stop fires, the app re-checks that no other window paused or ended it.
 - `/overlay` also works in an ordinary browser tab, without the always-on-top window.
-
-## Not built yet: Phase 2, the Claude connector
-
-The design handoff specifies a remote MCP server (Supabase Edge Function) plus an `/oauth/consent` page using Supabase Auth's OAuth 2.1 server, so Claude can find and edit tasks and notes. The schema and RLS are already set up for it: the connector runs as the signed-in user. `lib/split.ts` is ready to share for the `suggest_split` tool.
