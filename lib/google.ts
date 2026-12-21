@@ -1,6 +1,7 @@
 // Server-only: Google Calendar over OAuth (Settings → Connect Google Calendar).
 // Cadence lists your calendars and reads event titles and times. It writes only events you confirm from quick capture
-// on the Tasks page, to your primary calendar.
+// on the Tasks page, to your primary calendar. The Claude connector adds events with the same grant
+// (supabase/functions/_shared/gcal.ts).
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { CalEvent } from "./types";
 

@@ -93,7 +93,7 @@ One-time setup:
 6. **In Cadence: Settings → Google Sheet.** Paste the Sheet's link and Save. For each category, type the **Goal** it logs to, exactly as it's spelled in the Sheet's Goals tab (`Goals!A2:A10`), and the **Full at** minutes (e.g. LeetCode 45, Bass 30, Resume & portfolio 60; `0` for goals where finishing the task is the Full session, like Gym). Categories with no goal aren't synced. **Sync the last 7 days** writes days from before you set this up.
 7. **Optional:** the Sheet's *Logged by* dropdown only lists Check-in and Manual. The API accepts `Cadence` anyway, but Sheets may flag those cells as invalid. To clear it, select column H of Tasks → **Data → Data validation** → add `Cadence` to the list.
 
-**Full or Minimum when you tick a task.** In a category that syncs, ticking a task asks *Finished · Full* or *Did part · Minimum* (Esc cancels); categories that don't sync tick straight away. The hard stop's "Yes, it's done" counts as finished. Through the Claude connector, `complete_task` takes `full: true` or `false`. Tasks ticked before this existed stay Minimum unless their minutes reach *Full at*. Projects set up earlier need [`supabase/sheet-sync.sql`](supabase/sheet-sync.sql) run once more (it adds `tasks.done_full`); until then ticking works but always logs Minimum.
+**Full or Minimum when you tick a task.** In a category that syncs, ticking a task asks *Finished · Full* or *Did part · Minimum* (Esc cancels); categories that don't sync tick straight away. The hard stop's "Yes, it's done" counts as finished. Through the Claude connector, `complete_task` and `add_task` take `level: "full"` or `"minimum"` (`complete_task` still accepts the older `full: true`/`false`). Tasks ticked before this existed stay Minimum unless their minutes reach *Full at*. Projects set up earlier need [`supabase/sheet-sync.sql`](supabase/sheet-sync.sql) run once more (it adds `tasks.done_full`); until then ticking works but always logs Minimum.
 
 Settings shows when Cadence last wrote, and any day it couldn't write with the reason (for example "No access to the Sheet: share it with …", or a goal that isn't in the Goals tab). Function logs are under **Edge Functions → sheet-sync → Logs**. In demo mode the section is disabled.
 
@@ -104,13 +104,13 @@ Add Cadence to Claude as a custom connector, and Claude can read your categories
 | Tool | What it does |
 | --- | --- |
 | `list_categories` | Categories with weekly goals and minutes this week, plus your timezone and today's date |
-| `list_tasks` | To-dos: open (sorted by due date, then priority), done, or all; optionally one category |
+| `list_tasks` | To-dos: open (sorted by due date, then priority), done, or all; optionally one category. Each has its `level` (`full`, `minimum` or null) |
 | `list_planned_sessions` | Week timeblocks between two dates, with status and skip reasons |
 | `minutes_by_category` | Minutes worked per category between two dates |
 | `recent_notes` | Latest pro/delta notes, optionally one category |
 | `suggest_split` | Cadence's own split (`lib/split.ts`) of N minutes across tasks. It only suggests: nothing starts |
-| `add_task`, `complete_task` | Add a to-do, or tick one off. Ticking one off also counts toward the Google Sheet, like doing it in the app |
-| `add_planned_session` | Put a timeblock on the Week page. Times are read in your timezone; Claude is warned about overlaps |
+| `add_task`, `complete_task` | Add a to-do, or tick one off. Ticking one off also counts toward the Google Sheet, like doing it in the app. `level` says Full or Minimum for a Sheet-synced category (on `add_task`, the level it logs at when it's ticked off without one). `add_task` with `due_date` and `due_time` also puts it on your Google Calendar |
+| `add_planned_session` | Put a timeblock on the Week page, and on your primary Google Calendar if you connected it (`add_to_google_calendar: false` skips that). Times are read in your timezone; Claude is warned about overlaps. The result has the Google event's id and link |
 | `add_note` | File a pro and/or delta under a category, saved with source `claude` |
 
 1. **SQL.** Run [`supabase/connector.sql`](supabase/connector.sql) in the SQL editor (safe to re-run). It adds three small functions the tools call (your timezone, minutes per category for a date range, local time to instant), all running as the caller.
@@ -122,7 +122,15 @@ Add Cadence to Claude as a custom connector, and Claude can read your categories
    npx supabase functions deploy cadence-mcp --no-verify-jwt
    ```
 
-   `--no-verify-jwt` lets Claude read the discovery document (`/functions/v1/cadence-mcp/oauth-protected-resource`) without a token. The function checks the token itself on every other request. It needs no secrets of its own.
+   `--no-verify-jwt` lets Claude read the discovery document (`/functions/v1/cadence-mcp/oauth-protected-resource`) without a token. The function checks the token itself on every other request.
+
+   **Google Calendar (optional).** To let `add_planned_session` and timed `add_task` calls add events, connect Google Calendar in Settings first (see "Connect Google Calendar"), re-run [`supabase/google.sql`](supabase/google.sql) (it adds `planned_sessions.google_event_id`, so the Week page doesn't show a block and its event twice), and give the function the same OAuth client the app uses, so it can refresh your Google token:
+
+   ```bash
+   npx supabase secrets set GOOGLE_CLIENT_ID=<same as Vercel> GOOGLE_CLIENT_SECRET=<same as Vercel>
+   ```
+
+   Without them the tools still work, and their result says why the event wasn't added. Events only get added: moving or deleting the block in Cadence later doesn't change the event.
 5. **In Claude**: **Settings → Connectors → Add custom connector**, and paste the address from Cadence's **Settings → Claude connector** (`https://<your-project-ref>.supabase.co/functions/v1/cadence-mcp`). Click **Connect**, sign in to Cadence if asked, and click **Allow**.
 
 Try "What's on my plate this week?" or "Plan 45 minutes of LeetCode tomorrow at 7pm". **Settings → Claude connector** lists connected apps, with **Disconnect** for each. Function logs are under **Edge Functions → cadence-mcp → Logs**.

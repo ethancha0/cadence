@@ -22,3 +22,7 @@ begin
     create policy "owner all" on google_connections for all using (user_id = auth.uid()) with check (user_id = auth.uid());
   end if;
 end $$;
+
+-- The Google Calendar event the Claude connector's add_planned_session made for a block, so the Week page shows the
+-- block once instead of the block plus its event.
+alter table if exists planned_sessions add column if not exists google_event_id text;

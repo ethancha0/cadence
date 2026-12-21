@@ -14,13 +14,24 @@ Claude reaches Cadence through a remote MCP server, the `cadence-mcp` Edge Funct
 
 ## Decisions
 
-- **The tools run as the user, never with a secret key.** RLS is the only access control, as in the web app, and a bug in a tool can't reach another user's rows. Nothing in the function holds a secret.
+- **The tools run as the user, never with a secret key.** RLS is the only access control, as in the web app, and a bug in a tool can't reach another user's rows. The function holds no secret of its own; `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` only refresh the user's own Google grant.
 - **No delete tools,** and none that start or end sessions or change settings. Done tasks are reversible in the app. Notes are filed with `source = 'claude'`, which `notes` already allowed.
 - **Times.** `add_planned_session` takes ISO 8601 with an offset, or a wall-clock `YYYY-MM-DDTHH:MM` that Postgres reads in the user's `day_settings.timezone`, the zone the Week page writes. `list_categories` returns that zone and today's date, so Claude can resolve "tomorrow at 7pm". Date ranges are local dates, matching the Sheet and the Week page.
 - **`suggest_split` reuses `lib/split.ts` unchanged,** with the same context the Plan page builds: the last finished session's minutes per category, and days since each category was touched. With no task ids it picks tasks the way a Week block's **Plan & start** does: the top 1–4 open tasks by due date and priority, one per 35 minutes. To let Deno import `lib/split.ts`, `lib/format.ts` and `lib/types.ts`, their relative imports now carry `.ts` (with `allowImportingTsExtensions` in `tsconfig.json`). The Supabase CLI bundles files from anywhere in the repo.
 - **The consent decision is a Server Action, not a route handler.** Next checks the `Origin` header of Server Action posts, which covers cross-site form posts. Without JavaScript the form still works (a 303 to Claude). The page skips the app chrome (`AppChrome`'s auth paths) because it is a sign-in step.
 - **Asymmetric signing keys are required.** `@supabase/server` verifies tokens against the JWKS and refuses HS256. The README walks through **Migrate JWT secret** → **Rotate keys**.
 - `sheet-sync` now prefers the new secret key (`SUPABASE_SECRET_KEYS.default`) over the legacy `SUPABASE_SERVICE_ROLE_KEY`, so turning off legacy keys after the rotation doesn't break the Sheet.
+
+## Levels and Google Calendar (connector 1.1)
+
+- **`level` mirrors the app's Full/Minimum choice** (`cadence-mcp/level.ts`, the same rules as `setTaskDone` in `lib/store.tsx`). It is kept in `tasks.done_full` only for a category with a `sheet_goal`; elsewhere the tool says it isn't kept. `complete_task` still takes `full` (deprecated); giving both and disagreeing is an error. On an already-done task, `level` corrects how it was logged, which re-queues the Sheet day through the existing trigger. `add_task`'s `level` is stored on the open task and stands when it's completed without one. With no level, nothing is written to `done_full`, exactly as before.
+- **Projects that haven't re-run `sheet-sync.sql`** (no `done_full`): `list_tasks` falls back to the old columns with `level: null`, and the writes save without a level, with a note saying to re-run it.
+- **Ticking a task off doesn't write to Google Calendar,** in the app or here. It updates the Sheet (`cadence_sheet_on_task` queues the day).
+- **Calendar events.** `_shared/gcal.ts` reads the caller's `google_connections` row (RLS), refreshes the access token with `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` when it's within a minute of expiry, caches it in the row like `lib/google.ts`, and posts to `calendars/primary/events`. The grant from Settings already has `calendar.events` (added for quick capture), so no new scope was needed. A grant from before quick capture is read-only and gets a "reconnect" message. The event's private extended property `cadence` is `planned_session:<id>` or `task:<id>`.
+- **A calendar failure never fails the tool.** The Cadence row is saved, and `google_calendar` says `{ event_id, link }` or `{ error, code }` (`not-connected`, `not-configured`, `read-only`, `revoked`, `api-off`, `error`).
+- **No time on tasks.** Tasks only have a `due_date`, so `add_task`'s `due_time` and `duration_minutes` only shape the Google event; Cadence doesn't store the time.
+- **The Week page hides a Google event whose id is a block's `google_event_id`,** so a block made through Claude shows once. If the block is deleted, the event shows again (it's still in Google Calendar).
+- Verified on local Postgres with RLS through the real MCP handler, with Google faked: 31 checks for levels and events, the original 32 checks unchanged, and 5 on a project with the old `sheet-sync.sql` and no `google_event_id`. Unit tests: `cadence-mcp/level.test.ts`, `_shared/gcal.test.ts`.
 
 ## What was verified (no Supabase project was reachable from the build machine)
 
