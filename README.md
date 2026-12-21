@@ -11,9 +11,11 @@ Built with Next.js 16 (App Router), TypeScript, and Supabase (Postgres, Auth, RL
 ## Run it locally
 
 ```bash
-npm install
-npm run dev     # http://localhost:3000
+pnpm install
+pnpm dev        # http://localhost:3000
 ```
+
+Cadence uses [pnpm](https://pnpm.io) (the version is pinned in `package.json`). If you don't have it, `corepack enable` sets it up, or `npm install -g pnpm`.
 
 Without Supabase env vars, Cadence runs in **local demo mode**. Your data lives in this browser's localStorage, preloaded with sample data, and there's no sign-in. Use Settings → *Reset demo data* to start over.
 
@@ -23,7 +25,7 @@ Without Supabase env vars, Cadence runs in **local demo mode**. Your data lives 
 2. In **SQL Editor**, run [`supabase/schema.sql`](supabase/schema.sql). It creates the tables, row-level security (each user sees only their own rows), and the `category_stats` view. Then run [`supabase/week.sql`](supabase/week.sql) for the Week page (safe to re-run; existing projects only need this one).
 3. Copy `.env.example` to `.env.local` and fill in **Project Settings → API**: the project URL and the publishable (or anon) key.
 4. **Authentication → URL Configuration**: set *Site URL* to your app's origin (`http://localhost:3000` locally, your Vercel/Netlify URL in production) and add `<origin>/auth/callback` to *Redirect URLs*. Sign-up confirmation and password-reset emails land there.
-5. Restart `npm run dev`, go to `/signup`, and create your account.
+5. Restart `pnpm dev`, go to `/signup`, and create your account.
 6. Optional, since it's just you: **Authentication → Providers → Email** → turn off *Allow new users to sign up*.
 
 New accounts start empty, so add your categories at the bottom of the **Tasks** page, with a weekly goal for each if you want the Week page to track one.
@@ -37,7 +39,7 @@ New accounts start empty, so add your categories at the bottom of the **Tasks** 
 3. *Audience → Publish app*. While the app is in *Testing*, Google expires its sign-ins after 7 days and you'd have to reconnect every week. Publishing without verification is fine for personal use: Google shows a "Google hasn't verified this app" screen when you connect, and you continue through *Advanced → Go to Cadence*.
 4. *Clients → Create client → Web application*. Under **Authorized redirect URIs** add `http://localhost:3000/api/google/callback`, plus `https://<your production origin>/api/google/callback` once you deploy.
 5. Put the client ID and secret in `.env.local` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (server-only: no `NEXT_PUBLIC_`), and in your host's environment variables when you deploy.
-6. Run [`supabase/google.sql`](supabase/google.sql) in the Supabase SQL editor, restart `npm run dev`, and click *Connect Google Calendar*.
+6. Run [`supabase/google.sql`](supabase/google.sql) in the Supabase SQL editor, restart `pnpm dev`, and click *Connect Google Calendar*.
 
 **Or paste an iCal address.** Without the Google setup, the same Settings section takes secret iCal addresses. In Google Calendar on the web: **Settings → *your calendar* → Integrate calendar → Secret address in iCal format**. Paste it into Cadence's **Settings → Calendars** and pick a colour. Repeat for each calendar. Cadence only reads these feeds (through `/api/calendar`, which only fetches `calendar.google.com` iCal addresses) and never writes to your calendar. Anyone with a secret address can read that calendar, so treat it like a password. In demo mode the Week page shows a sample timetable instead.
 
@@ -150,7 +152,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `app/(app)/week/page.tsx` | The Week page: calendar events in colour, translucent timeblocks you drag on, move and resize. Each timeblock is a `planned_sessions` row; **Plan & start** fills the Plan page from it. |
 | `app/api/calendar/route.ts`, `lib/ical.ts` | Reads the user's iCal feeds server-side and expands recurring events for the requested range. |
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
-| `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `npm test` runs the row logic's tests. |
+| `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `pnpm test` runs the row logic's tests. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
 | `components/Capture.tsx`, `app/api/capture/route.ts`, `lib/capture.ts` | Quick capture: the box, voice recording and suggestion cards; the route that asks Claude for structured suggestions and checks them; the shared types and date helpers. |
@@ -169,12 +171,12 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 A small panel that floats over your other apps in the top-right corner of the screen. It shows the running block and timer, the session ribbon, your last note for the category, and your tasks. It stays faint until you hover it, clicks pass through it until then, and it turns solid with the hard-stop prompt when a block ends.
 
 ```bash
-npm run dev               # the app must be running; the overlay loads it
+pnpm dev                  # the app must be running; the overlay loads it
 cd desktop && npm install # first time only
-npm start                 # or `npm run desktop` from the repo root
+npm start                 # or `pnpm desktop` from the repo root
 ```
 
-To install it as an app instead, run `npm run desktop:build` on your Mac (after `cd desktop && npm install`), then drag `desktop/dist/mac-arm64/Cadence.app` (or `dist/mac/` on an Intel Mac) into Applications. The packaged app loads production (`PRODUCTION_URL` in `desktop/main.js`), so no local server is needed. Add it under **System Settings → General → Login Items** to start it when you log in.
+To install it as an app instead, run `pnpm desktop:build` on your Mac (after `cd desktop && npm install`), then drag `desktop/dist/mac-arm64/Cadence.app` (or `dist/mac/` on an Intel Mac) into Applications. The packaged app loads production (`PRODUCTION_URL` in `desktop/main.js`), so no local server is needed. Add it under **System Settings → General → Login Items** to start it when you log in.
 
 - **Signing:** the build signs ad hoc, which needs no Apple Developer account and runs on the Mac that built it. If macOS blocks a copy from another Mac, open it once, then choose **Open Anyway** in **System Settings → Privacy & Security**.
 - **⌥⌘K** shows and hides the overlay. **Open Cadence** in its footer opens the full app in a window of its own. That window shares the overlay's sign-in and demo data, so use it rather than your browser in demo mode.

@@ -44,3 +44,6 @@ next-env.d.ts
 # desktop shell
 /desktop/node_modules
 /desktop/dist
+
+# the app uses pnpm; desktop/ keeps its own lockfiles
+/package-lock.json
