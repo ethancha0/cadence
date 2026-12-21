@@ -8,6 +8,8 @@ export interface Category {
   created_at: string;
   weekly_goal_minutes?: number | null; // optional: rows saved before the week planner lack it
   color?: CalColor | null; // optional: rows saved before supabase/tasks.sql lack it; see categoryColor()
+  sheet_goal?: string | null; // the Goal this category logs to in the accountability Sheet (supabase/sheet-sync.sql); null = not synced
+  sheet_full_minutes?: number | null; // minutes in a day that make the Sheet row Full; 0 = any logged day; null = only Minimum
 }
 
 export interface Task {

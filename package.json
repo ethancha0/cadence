@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "desktop": "npm --prefix desktop start",
-    "desktop:build": "npm --prefix desktop run build"
+    "desktop:build": "npm --prefix desktop run build",
+    "test": "node --test \"supabase/functions/**/*.test.ts\""
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",

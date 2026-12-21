@@ -522,6 +522,7 @@ function useStoreValue({ poll }: StoreOptions = {}) {
     updateDaySettings,
     setCategoryGoal: (id: string, minutes: number | null) => void patch("categories", id, { weekly_goal_minutes: minutes }),
     setCategoryColor: (id: string, color: CalColor) => void patch("categories", id, { color }),
+    setCategorySheet: (id: string, p: Pick<Category, "sheet_goal" | "sheet_full_minutes">) => patch("categories", id, p),
     addPlanned,
     updatePlanned: (id: string, p: Partial<PlannedSession>) => void patch("planned", id, p),
     removePlanned: (id: string) => void drop("planned", id),

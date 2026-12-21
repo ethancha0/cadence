@@ -41,6 +41,58 @@ New accounts start empty, so add your categories at the bottom of the **Tasks** 
 
 **Or paste an iCal address.** Without the Google setup, the same Settings section takes secret iCal addresses. In Google Calendar on the web: **Settings → *your calendar* → Integrate calendar → Secret address in iCal format**. Paste it into Cadence's **Settings → Calendars** and pick a colour. Repeat for each calendar. Cadence only reads these feeds (through `/api/calendar`, which only fetches `calendar.google.com` iCal addresses) and never writes to your calendar. Anyone with a secret address can read that calendar, so treat it like a password. In demo mode the Week page shows a sample timetable instead.
 
+### Sync to your Google Sheet
+
+Cadence can fill in the Tasks tab of your accountability Sheet by itself. When a block ends, a task is marked done, or you skip a planned session from a reminder, it writes **one row per goal per day** to columns A–H (Date, Goal, Task, Time block, Status, Reason, Minutes, Logged by = `Cadence`), never the formula columns I–L. If the day already has a **Planned** row for that goal, Cadence takes it over instead of adding another. Later blocks the same day update the same row: minutes add up, and the status becomes Full once the day reaches the category's threshold. It's one row per goal and day, not per block, because the Sheet's streak and "this week" counts count rows.
+
+Status is **Full** when the day's minutes reach the category's *Full at* minutes, **Minimum** for 2 minutes or more (or a done task), and **Skipped** (with your reason) when the only thing that day was a skip. Each row carries a note on its *Logged by* cell (`cadence:2026-12-21:LeetCode`). That note is how Cadence finds the row again, so a retry never duplicates it. Leave it there.
+
+It runs entirely server-side, so it works with Cadence closed: Postgres triggers queue the day, `pg_net` pings the `sheet-sync` Edge Function, and the function writes with a Google **service account** you share the Sheet with. That's simpler than another OAuth grant: there's no consent screen, no refresh token to expire, and the account can reach only the files you share with it. A cron job retries anything that failed every 5 minutes.
+
+One-time setup:
+
+1. **SQL.** Run [`supabase/sheet-sync.sql`](supabase/sheet-sync.sql) in the SQL editor (after `schema.sql` and `week.sql`; safe to re-run). If `create extension` is refused, enable **pg_cron** and **pg_net** under Database → Extensions first.
+2. **Service account.** In [Google Cloud Console](https://console.cloud.google.com) (the Calendar project is fine):
+   - **APIs & Services → Library → Google Sheets API → Enable.**
+   - **IAM & Admin → Service Accounts → Create service account**, named e.g. `cadence-sheet-sync`. It needs no roles and no user access: skip those steps.
+   - Open it → **Keys → Add key → Create new key → JSON**. A `.json` file downloads. It's a password: don't commit it. (If Google says key creation is disabled, your organization blocks it. Use a personal Google account's project.)
+3. **Share the Sheet with it.** Open the Sheet → **Share** → paste the service account's email (`client_email` in the JSON, `…@….iam.gserviceaccount.com`) → **Editor** → untick *Notify people* → Share.
+4. **Deploy the Edge Function** from the repo root, with the [Supabase CLI](https://supabase.com/docs/guides/cli) (`npx supabase` works without installing it):
+
+   ```bash
+   npx supabase login
+   ```
+
+   ```bash
+   npx supabase link --project-ref <your-project-ref>
+   ```
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+   ```bash
+   npx supabase secrets set CADENCE_SYNC_SECRET=<the value from openssl> GOOGLE_SERVICE_ACCOUNT_JSON="$(cat path/to/key.json)"
+   ```
+
+   ```bash
+   npx supabase functions deploy sheet-sync --no-verify-jwt
+   ```
+
+   `--no-verify-jwt` is needed because Postgres calls the function, not a signed-in browser. The function checks `CADENCE_SYNC_SECRET` instead and does nothing without it.
+5. **Tell Postgres where the function is.** In the SQL editor, with your project ref and the same secret:
+
+   ```sql
+   select vault.create_secret('https://<your-project-ref>.supabase.co/functions/v1/sheet-sync', 'cadence_sheet_sync_url');
+   select vault.create_secret('<the value from openssl>', 'cadence_sheet_sync_secret');
+   ```
+
+   (To change one later: `select vault.update_secret((select id from vault.secrets where name = 'cadence_sheet_sync_secret'), '<new value>');`)
+6. **In Cadence: Settings → Google Sheet.** Paste the Sheet's link and Save. For each category, type the **Goal** it logs to, exactly as it's spelled in the Sheet's Goals tab (`Goals!A2:A10`), and the **Full at** minutes (e.g. LeetCode 45, Bass 30, Resume & portfolio 60; `0` for goals where finishing the task is the Full session, like Gym). Categories with no goal aren't synced. **Sync the last 7 days** writes days from before you set this up.
+7. **Optional:** the Sheet's *Logged by* dropdown only lists Check-in and Manual. The API accepts `Cadence` anyway, but Sheets may flag those cells as invalid. To clear it, select column H of Tasks → **Data → Data validation** → add `Cadence` to the list.
+
+Settings shows when Cadence last wrote, and any day it couldn't write with the reason (for example "No access to the Sheet: share it with …", or a goal that isn't in the Goals tab). Function logs are under **Edge Functions → sheet-sync → Logs**. In demo mode the section is disabled.
+
 ## Deploy (Vercel or Netlify, free tier)
 
 Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (and `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` if you use Connect Google Calendar) as environment variables, and deploy. Then update the Supabase Site URL and redirect URL (step 4) to the deployed origin, and add the deployed `/api/google/callback` to the Google OAuth client's redirect URIs.
@@ -58,6 +110,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `app/(app)/week/page.tsx` | The Week page: calendar events in colour, translucent timeblocks you drag on, move and resize. Each timeblock is a `planned_sessions` row; **Plan & start** fills the Plan page from it. |
 | `app/api/calendar/route.ts`, `lib/ical.ts` | Reads the user's iCal feeds server-side and expands recurring events for the requested range. |
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
+| `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `npm test` runs the row logic's tests. |
 | `proxy.ts` | Next 16's middleware: refreshes the Supabase session and redirects signed-out visitors to `/login`. |
 | `components/DesktopOverlay.tsx` | The desktop overlay at `/overlay`: current block, session, last note and tasks in one small panel. |
 | `desktop/` | The Electron shell that pins `/overlay` to the top-right of your screen. |

@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { CalendarSettings } from "@/components/CalendarSettings";
+import { SheetSettings } from "@/components/SheetSettings";
 import { chime, notifyPermission, requestNotifyPermission, testNotify, type NotifyPermission, type TestResult } from "@/lib/alerts";
 import { resetLocalDemo } from "@/lib/backend";
 import { useStore } from "@/lib/store";
@@ -61,6 +62,8 @@ export default function SettingsPage() {
         <Suspense>
           <CalendarSettings />
         </Suspense>
+
+        <SheetSettings />
 
         <section>
           <h6>Notifications</h6>
