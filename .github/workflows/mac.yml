@@ -1,0 +1,46 @@
+# Builds the Mac app in mac/ and runs its tests. Nothing is signed for release or published.
+name: Mac app
+
+on:
+  push:
+    branches: [claude/sleepy-edison-1q8z5h]
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mac
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode version
+        run: ls -d /Applications/Xcode*.app; xcodebuild -version; swift --version
+      - name: Build and test
+        run: |
+          set -o pipefail
+          xcodebuild -scheme PostureApp -destination 'platform=macOS' -derivedDataPath build \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test 2>&1 | tee xcodebuild.log \
+            | grep -E "error:|warning: |✘|✔ Test run|Test run with|Suite .* failed|\*\* |recorded an issue|IMAGE" || true
+          grep -q "\*\* TEST SUCCEEDED \*\*" xcodebuild.log
+      # What the island looks like, drawn offscreen by the tests from made-up data.
+      - name: Collect the rendered islands
+        if: always()
+        run: mkdir -p shots && find "$TMPDIR" -maxdepth 1 -name '*.png' -exec cp {} shots/ \;
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: island
+          path: |
+            mac/shots
+            mac/xcodebuild.log
+          if-no-files-found: ignore
