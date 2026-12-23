@@ -16,7 +16,12 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-26
+    # Two pools, because GitHub sometimes runs out of one.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
@@ -39,7 +44,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: island
+          name: island-${{ matrix.os }}
           path: |
             mac/shots
             mac/xcodebuild.log
