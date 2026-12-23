@@ -21,6 +21,10 @@ struct MenuBarMenu: View {
         ))
         Text(MenuText.today(active: app.activeToday, breaks: app.breaksToday))
         Text(MenuText.camera(app.camera, app.cameraState))
+        Button("Stats…") {
+            NSApp.activate()
+            openWindow(id: StatsView.windowID)
+        }
         Divider()
         if case .microphone(let user) = app.hold {
             Button("Don’t wait for \(user.name)") { app.ignoreMicrophone(of: user) }

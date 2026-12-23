@@ -90,6 +90,46 @@ final class LogStore {
         (try? context.fetch(FetchDescriptor<WalkPrompt>(sortBy: [SortDescriptor(\.shownAt)]))) ?? []
     }
 
+    /// Adds up the last `count` days, oldest first and ending on `today`.
+    func stats(days count: Int, endingOn today: Date) -> [DayStats] {
+        let calendar = Calendar.current
+        let last = calendar.startOfDay(for: today)
+        let days = (0..<count).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: last) }
+        guard let first = days.first else { return [] }
+        var stats = Dictionary(uniqueKeysWithValues: days.map { ($0, DayStats(day: $0)) })
+        func change(_ date: Date, _ body: (inout DayStats) -> Void) {
+            let day = calendar.startOfDay(for: date)
+            guard var changed = stats[day] else { return }
+            body(&changed)
+            stats[day] = changed
+        }
+
+        let summaries = try? context.fetch(FetchDescriptor<DaySummary>(predicate: #Predicate { $0.day >= first }))
+        for summary in summaries ?? [] { change(summary.day) { $0.active = summary.activeSeconds } }
+        if unsavedActive > 0 { change(today) { $0.active = ($0.active ?? 0) + unsavedActive } }
+
+        let prompts = try? context.fetch(FetchDescriptor<WalkPrompt>(predicate: #Predicate { $0.shownAt >= first }))
+        for prompt in prompts ?? [] {
+            change(prompt.shownAt) {
+                $0.snoozes += prompt.snoozes
+                $0.cancelledWalks += prompt.stays
+                switch prompt.outcome.flatMap(WalkTimer.Outcome.init) {
+                case .walked: $0.walks += 1
+                case .steppedAway: $0.steppedAway += 1
+                case .restarted, nil: break
+                }
+            }
+        }
+
+        let flags = try? context.fetch(FetchDescriptor<Flag>(predicate: #Predicate { $0.at >= first }))
+        for flag in flags ?? [] where flag.kind == "mouth" {
+            change(flag.at) {
+                if flag.response == Flag.Response.wrongCall.rawValue { $0.wrongCalls += 1 } else { $0.mouthNudges += 1 }
+            }
+        }
+        return days.compactMap { stats[$0] }
+    }
+
     func add(_ sample: CameraSample) {
         context.insert(sample)
         save()

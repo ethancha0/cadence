@@ -18,7 +18,7 @@ Menu bar app, presence tracking, walk nudge, log, and the no-camera notice.
 11. **Reset session** is in the menu and on the nudge, for breaks the app missed. It isn't counted as a break.
 12. **Lock and sleep are checked on every tick** rather than through notifications.
 
-13. **The island stays beside the notch all the time** (Ethan, 2026-12-23), showing minutes at the Mac this session and a little person who walks while the clock runs. Hovering opens it, with Reset and Pause. A menu item hides it, and nudges still appear.
+13. **The island stays beside the notch all the time** (Ethan, 2026-12-23), showing minutes at the Mac this session and a little person who walks while the clock runs. Hovering opens it right away, with Reset and Pause, and it closes as soon as you leave (Ethan, 2026-12-23). A menu item hides it, and nudges still appear.
 14. **The session time keeps counting after a walk is due.** The walk countdown is separate and stops there.
 15. **Pausing the timer stops the clock and all walk nudges** until you resume, reset, or are away for 5 minutes. "Pause nudges for 1 hour" is different: the clock keeps running.
 
@@ -66,8 +66,18 @@ Mouth only. Posture comes at the end.
 
 ### Needs a manual check
 - The live camera: starting, the photo, a real open mouth, and closing the lid
-- CPU and battery with the camera on. The island alone used about 0.1 to 0.3% CPU.
+- Battery with the camera on. CPU on the M1 Pro (debug build): the island alone is about 0.1 to 0.3% of one core. With the camera on it is about 6%, nearly all of it macOS delivering frames, plus about 1% for the checks.
 - Glasses, a hand on the face, eating, and dim light
+
+## Step 5: stats (built 2026-12-23, waiting on Ethan's checks)
+
+**Stats…** in the menu: the last 7 or 30 days as charts or a table. Pointing at a day shows it in every chart.
+
+- **Time at your Mac:** the average leaves out days the app didn't run.
+- **Walk breaks:** walks you finished, plus times you left after a nudge. The same count as the menu.
+- **Open-mouth nudges:** wrong calls are left out and counted separately.
+- **Snoozes:** cancelled walks are counted separately.
+- A walk nudge left open when the app quits has no ending, so it never counts as a break. Breaks taken before a nudge aren't logged either.
 
 ## For posture, at the end
 - Add the neutral zone between the tall and slouched samples, sized from the recorded samples.

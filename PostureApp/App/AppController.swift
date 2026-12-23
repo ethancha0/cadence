@@ -219,6 +219,8 @@ final class AppController {
         Log.walk.info("snoozed, \(self.timer.snoozesUsed) so far")
     }
 
+    func stats(days: Int, now: Date = .now) -> [DayStats] { store?.stats(days: days, endingOn: now) ?? [] }
+
     // MARK: Private
 
     private func perform(_ action: IslandAction) {

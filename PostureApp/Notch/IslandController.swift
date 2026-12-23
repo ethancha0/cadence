@@ -13,10 +13,10 @@ protocol IslandPresenting: AnyObject {
 final class IslandController: IslandPresenting {
     struct Timing {
         var nudgeStaysOpen: Duration = .seconds(10)
+        /// For one that dropped down by itself. If hovering opened it, it closes as soon as you leave.
         var nudgeStaysOpenAfterHover: Duration = .seconds(3)
         var nudgeDropsAgainAfter: Duration = .seconds(5 * 60)
         var mouthNudgeStaysOpen: Duration = .seconds(6)
-        var sessionStaysOpenAfterHover: Duration = .milliseconds(600)
     }
 
     private static let animationTime: Duration = .milliseconds(600)
@@ -25,6 +25,7 @@ final class IslandController: IslandPresenting {
     private var panel: NotchPanel?
     private var model: IslandModel?
     private var isClosing = false
+    private var openedByHover = false
     private var next: Task<Void, Never>?
     private var arming: Task<Void, Never>?
     private var screenObserver: (any NSObjectProtocol)?
@@ -84,6 +85,7 @@ final class IslandController: IslandPresenting {
 
     private func expand() {
         guard let model else { return }
+        openedByHover = false
         let presentation: NotchGeometry.Presentation = model.content.nudge?.kind == .mouth ? .photo : .expanded
         place(presentation)
         present(presentation)
@@ -121,9 +123,14 @@ final class IslandController: IslandPresenting {
         switch (model.presentation, isInside) {
         case (.expanded, true), (.photo, true): next?.cancel()
         case (.expanded, false), (.photo, false):
-            after(hasNudge ? timing.nudgeStaysOpenAfterHover : timing.sessionStaysOpenAfterHover) { $0.collapse() }
-        // A short wait, so passing over it on the way to a menu doesn't open it.
-        case (.compact, true): after(.milliseconds(250)) { $0.expand() }
+            if hasNudge, !openedByHover {
+                after(timing.nudgeStaysOpenAfterHover) { $0.collapse() }
+            } else {
+                collapse()
+            }
+        case (.compact, true):
+            expand()
+            openedByHover = true
         case (.compact, false): after(Self.animationTime) { $0.settle() }
         case (.hidden, _): break
         }
@@ -160,6 +167,7 @@ final class IslandController: IslandPresenting {
         // While hidden, the window is already sized for what's about to drop down.
         let presentation = model.presentation == .hidden ? .expanded : model.presentation
         panel.setFrame(model.geometry.panelFrame(presentation, in: screen.frame), display: true)
+        updateHoverSize()
     }
 
     private func place(_ presentation: NotchGeometry.Presentation) {
@@ -172,6 +180,13 @@ final class IslandController: IslandPresenting {
             ? .easeOut(duration: 0.15)
             : presentation.isOpen ? .spring(duration: 0.5, bounce: 0.25) : .spring(duration: 0.4, bounce: 0)
         withAnimation(animation) { model?.presentation = presentation }
+        updateHoverSize()
+    }
+
+    /// Hovering follows the shape and not the window, which stays big until the island has closed.
+    private func updateHoverSize() {
+        guard let model else { return }
+        (panel?.contentView as? NotchContentView)?.hoverSize = model.geometry.size(model.presentation)
     }
 
     /// Only one step is ever waiting. Scheduling a new one replaces it.
@@ -226,6 +241,11 @@ private final class NotchHostingView: NSHostingView<IslandView> {
 /// changed size, SwiftUI would jump it sideways instead of growing it from the notch.
 private final class NotchContentView: NSView {
     var onHover: (Bool) -> Void = { _ in }
+    /// The size of the island, at the top center.
+    var hoverSize = CGSize.zero {
+        didSet { updateTrackingAreas() }
+    }
+    private var hoverArea: NSTrackingArea?
     private let host: NSView
 
     init(host: NSView) {
@@ -252,22 +272,28 @@ private final class NotchContentView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        trackingAreas.filter { $0.owner === self && $0.userInfo?["hover"] != nil }.forEach(removeTrackingArea)
-        let margin = NotchGeometry.margin
-        // The margin is below and beside the shape. The view is flipped, so y = 0 is the top.
-        let shape = NSRect(x: margin, y: 0, width: bounds.width - margin * 2, height: bounds.height - margin)
-        addTrackingArea(NSTrackingArea(
-            rect: shape, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: ["hover": true]
-        ))
+        let shape = NSRect(x: (bounds.width - hoverSize.width) / 2, y: 0, width: hoverSize.width, height: hoverSize.height)
+        guard hoverArea?.rect != shape else { return }
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: shape, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
     }
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        if event.trackingArea?.userInfo?["hover"] != nil { onHover(true) }
+        hoverChanged(true, event)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        if event.trackingArea?.userInfo?["hover"] != nil { onHover(false) }
+        hoverChanged(false, event)
+    }
+
+    private func hoverChanged(_ isInside: Bool, _ event: NSEvent) {
+        guard let window, let hoverArea else { return }
+        if event.trackingArea === hoverArea { return onHover(isInside) }
+        // The shape changed size while this event was on its way, so check where the pointer is now.
+        onHover(hoverArea.rect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)))
     }
 }

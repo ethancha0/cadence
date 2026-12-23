@@ -9,6 +9,12 @@ struct PostureAppMain: App {
         MenuBarExtra("Posture App", systemImage: "figure.walk") {
             MenuBarMenu(app: appDelegate.app)
         }
+        Window("Stats", id: StatsView.windowID) {
+            StatsView { appDelegate.app.stats(days: $0) }
+        }
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
         Window("Camera test", id: CameraTestView.windowID) {
             CameraTestView(model: appDelegate.cameraTest)
         }

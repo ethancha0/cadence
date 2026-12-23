@@ -3,6 +3,7 @@
 A native macOS menu bar app that nudges you about tech neck, an open mouth, and taking walks. Everything stays on the Mac.
 
 - Design: `docs/plan.md` (the original plan). Status and changes to the plan: `docs/progress.md`, which wins where they differ.
+- What's left: `docs/todo.md`. Combining with Cadence: `docs/cadence-handoff.md`.
 - Build one step of the plan's build order at a time, then stop for Ethan to try it. Ethan does all git.
 - `dorso/` is a separate open-source clone (MIT) kept for reference. Don't edit it, and keep its notice if you copy code.
 
