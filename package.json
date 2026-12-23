@@ -10,7 +10,7 @@
     "lint": "eslint",
     "desktop": "npm --prefix desktop start",
     "desktop:build": "npm --prefix desktop run build",
-    "test": "node --test \"supabase/functions/**/*.test.ts\""
+    "test": "node --test \"supabase/functions/**/*.test.ts\" \"lib/**/*.test.ts\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.23.0",
