@@ -58,7 +58,7 @@ struct SignInView: View {
         isBusy = true
         problem = nil
         Task {
-            do {
+            do throws(CadenceAccount.Problem) {
                 try await account.signIn(email: email.trimmingCharacters(in: .whitespaces), password: password)
                 password = ""
             } catch {
