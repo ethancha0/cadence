@@ -16,12 +16,7 @@ concurrency:
 
 jobs:
   test:
-    # Two pools, because GitHub sometimes runs out of one.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-26-intel]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26
     timeout-minutes: 30
     defaults:
       run:
@@ -34,17 +29,20 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -scheme PostureApp -destination 'platform=macOS' -derivedDataPath build \
-            ARCHS="$(uname -m)" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test 2>&1 | tee xcodebuild.log \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test 2>&1 | tee xcodebuild.log \
             | grep -E "error:|warning: |✘|✔ Test run|Test run with|Suite .* failed|\*\* |recorded an issue|IMAGE" || true
           grep -q "\*\* TEST SUCCEEDED \*\*" xcodebuild.log
       # What the island looks like, drawn offscreen by the tests from made-up data.
       - name: Collect the rendered islands
         if: always()
         run: mkdir -p shots && find "$TMPDIR" -maxdepth 1 -name '*.png' -exec cp {} shots/ \;
+      - name: TEMPORARY print the islands
+        if: always()
+        run: cd shots && for f in island-notch-*.png island-plain-current-*.png; do echo "PNG $f $(base64 -i "$f" | tr -d '\n')"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: island-${{ matrix.os }}
+          name: island
           path: |
             mac/shots
             mac/xcodebuild.log
