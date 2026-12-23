@@ -351,7 +351,7 @@ final class AppController {
         let isPrompting = timer.phase == .prompting
         // The dimmed screen has its own countdown.
         if case .walking = timer.phase { return island.update(nil) }
-        let schedule = showsSchedule ? ScheduleText.island(schedule, now: now) : nil
+        let schedule = showsSchedule ? ScheduleText.island(self.schedule, now: now) : nil
         // With session time off, something on your calendar still brings the island out.
         guard showsSession || isPrompting || mouthNudge != nil || schedule?.pill != nil else { return island.update(nil) }
         let nudge: IslandContent.Nudge? = if let mouthNudge {
