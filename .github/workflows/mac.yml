@@ -34,7 +34,7 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -scheme PostureApp -destination 'platform=macOS' -derivedDataPath build \
-            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test 2>&1 | tee xcodebuild.log \
+            ARCHS="$(uname -m)" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test 2>&1 | tee xcodebuild.log \
             | grep -E "error:|warning: |✘|✔ Test run|Test run with|Suite .* failed|\*\* |recorded an issue|IMAGE" || true
           grep -q "\*\* TEST SUCCEEDED \*\*" xcodebuild.log
       # What the island looks like, drawn offscreen by the tests from made-up data.
