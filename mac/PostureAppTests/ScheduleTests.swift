@@ -103,14 +103,17 @@ struct AgendaFeedTests {
 
     @Test func anOldAnswerIsDroppedAndTheNextFailureSaysSo() throws {
         var feed = AgendaFeed()
-        let first = try #require(feed.ask(account: "a", isPresent: true, now: now))
+        let firstQuestion = feed.ask(account: "a", isPresent: true, now: now)
+        let first = try #require(firstQuestion)
         #expect(feed.state == .waiting)
         feed.answer(first, agenda, now: now)
         #expect(feed.state == .ready(agenda))
-        let second = try #require(feed.ask(account: "a", isPresent: true, now: now + 60))
+        let secondQuestion = feed.ask(account: "a", isPresent: true, now: now + 60)
+        let second = try #require(secondQuestion)
         feed.answer(second, nil, now: now + 60)
         #expect(feed.state == .ready(agenda))
-        let third = try #require(feed.ask(account: "a", isPresent: true, now: now + 15 * 60))
+        let thirdQuestion = feed.ask(account: "a", isPresent: true, now: now + 15 * 60)
+        let third = try #require(thirdQuestion)
         #expect(feed.state == .waiting)
         feed.answer(third, nil, now: now + 15 * 60)
         #expect(feed.state == .unreachable)
@@ -118,8 +121,10 @@ struct AgendaFeedTests {
 
     @Test func anotherAccountNeverSeesTheOldOne() throws {
         var feed = AgendaFeed()
-        let first = try #require(feed.ask(account: "a", isPresent: true, now: now))
-        let second = try #require(feed.ask(account: "b", isPresent: true, now: now + 5))
+        let firstQuestion = feed.ask(account: "a", isPresent: true, now: now)
+        let first = try #require(firstQuestion)
+        let secondQuestion = feed.ask(account: "b", isPresent: true, now: now + 5)
+        let second = try #require(secondQuestion)
         feed.answer(first, agenda, now: now + 6)
         #expect(feed.state == .waiting)
         feed.answer(second, agenda, now: now + 7)
@@ -145,7 +150,7 @@ struct AgendaFeedTests {
 
     func count(_ part: String) -> Int { requests.count { $0.url!.absoluteString.contains(part) } }
 
-    func send(_ request: URLRequest) async throws -> (Data, Int) {
+    @MainActor func send(_ request: URLRequest) async throws -> (Data, Int) {
         requests.append(request)
         // Lets another request overtake this one, as on a real network.
         await Task.yield()
