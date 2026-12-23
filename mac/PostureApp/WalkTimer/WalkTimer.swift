@@ -14,8 +14,10 @@ nonisolated struct PresenceReading: Equatable {
 nonisolated struct WalkTimer {
     struct Rules: Equatable {
         var interval: TimeInterval = 45 * 60
-        /// Being away this long resets the timer, whether or not you were prompted.
+        /// Being away this long resets the walk countdown, whether or not you were prompted.
         var resetAfterAway: TimeInterval = 5 * 60
+        /// Being away this long ends the session. A walk or a short break doesn't.
+        var sessionEndsAfterAway: TimeInterval = CameraNoticePolicy.newSessionAfter
         /// How long the screen stays dimmed after choosing "walk".
         var walkLength: TimeInterval = 5 * 60
         /// Cancelling a walk still counts it if you were away this long.
@@ -62,7 +64,8 @@ nonisolated struct WalkTimer {
     var rules: Rules
     private(set) var phase: Phase = .counting
     private(set) var activeTime: TimeInterval = 0
-    /// Time at the Mac since the last break. Unlike `activeTime`, it keeps going once a walk is due.
+    /// Time at the Mac since you last came back from a long break. Unlike `activeTime`, it keeps going once a walk is
+    /// due, and carries on after the walk.
     private(set) var sessionTime: TimeInterval = 0
     /// Paused by hand. Lasts until you resume, reset, or take a break.
     private(set) var isPaused = false
@@ -101,6 +104,7 @@ nonisolated struct WalkTimer {
 
         var result = TickResult()
         if isPresent, !wasPresent || slept { result.returnedAfter = absence }
+        if absence >= rules.sessionEndsAfterAway { sessionTime = 0 }
 
         if case .walking(let until) = phase {
             if absence >= rules.walkCountsAfter { hasWalkedEnough = true }
@@ -191,6 +195,7 @@ nonisolated struct WalkTimer {
     /// Starts a new session by hand, for a break the app missed.
     mutating func restart(now: Date) -> Event? {
         lastSeen = max(lastSeen, now)
+        sessionTime = 0
         return reset(hasPrompted ? .restarted : nil)
     }
 
@@ -206,7 +211,6 @@ nonisolated struct WalkTimer {
 
     private mutating func reset(_ outcome: Outcome?) -> Event? {
         isPaused = false
-        sessionTime = 0
         guard phase != .counting || activeTime > 0 else { return nil }
         phase = .counting
         activeTime = 0

@@ -185,7 +185,11 @@ import Testing
         fakes.isTyping = false
         run(from: 12, to: 15)
         #expect(fakes.island?.activity == .away)
+        // A short break resets the walk countdown but not the session.
         run(from: 15, to: 18)
+        #expect(fakes.island?.detail == "Walk in 45 min")
+        #expect(fakes.island?.minutes == 13 || fakes.island?.minutes == 14)
+        run(from: 18, to: 43)
         #expect(fakes.island?.minutes == 0)
     }
 

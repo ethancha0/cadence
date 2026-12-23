@@ -171,6 +171,7 @@ struct WalkTimerTests {
         d.run(30, .typing)
         #expect(d.timer.restart(now: d.now) == .reset(nil))
         #expect(d.timer.activeTime == 0)
+        #expect(d.timer.sessionTime == 0)
         d.run(44.9, .typing)
         #expect(d.timer.phase == .counting)
 
@@ -209,8 +210,40 @@ struct WalkTimerTests {
         d.timer.snooze(now: d.now)
         d.run(3, .typing)
         #expect(d.timer.sessionTime == 58 * 60)
-        d.run(5.1, .idle)
+    }
+
+    @Test func onlyALongBreakEndsTheSession() {
+        var d = TimerDriver()
+        d.run(20, .typing)
+        d.run(10, .idle)
+        #expect(d.timer.activeTime == 0)
+        d.run(10, .typing)
+        let session = d.timer.sessionTime
+        #expect(session >= 30 * 60)
+        d.run(29, .idle)
+        #expect(d.timer.sessionTime >= session)
+        d.run(1.1, .idle)
         #expect(d.timer.sessionTime == 0)
+    }
+
+    @Test func aWalkDoesNotEndTheSession() {
+        var d = TimerDriver.prompting()
+        d.timer.walk(now: d.now)
+        d.run(5, .idle)
+        #expect(d.events == [.reset(.walked)])
+        #expect(d.timer.activeTime == 0)
+        #expect(d.timer.sessionTime == 45 * 60)
+    }
+
+    @Test func closingTheLidForLongEndsTheSession() {
+        var d = TimerDriver()
+        d.run(20, .typing)
+        d.step(29 * 60, .typing)
+        #expect(d.timer.sessionTime == 20 * 60)
+        d.step(31 * 60, .typing)
+        #expect(d.timer.sessionTime == 0)
+        d.run(1, .typing)
+        #expect(d.timer.sessionTime == 60)
     }
 
     @Test func pausingStopsTheClockUntilResumed() {
