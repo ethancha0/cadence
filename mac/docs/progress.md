@@ -79,6 +79,25 @@ Mouth only. Posture comes at the end.
 - **Snoozes:** cancelled walks are counted separately.
 - A walk nudge left open when the app quits has no ending, so it never counts as a break. Breaks taken before a nudge aren't logged either.
 
+## Cadence in the notch (built 2026-12-23, waiting on Ethan's checks)
+
+The app moved into the Cadence repo as `mac/`, and the island shows your calendar.
+
+- **What's a time block:** whatever is on your calendar in Cadence: Google Calendar events, plus blocks drawn on the Week page. They're treated the same. All-day events and skipped blocks are left out.
+- **Read-only** (Ethan, 2026-12-23). Cadence's session mode is going away, so there's no Start, Pause or End, no live Cadence timer, and no nudge when a block begins.
+- **Beside the notch:** "22m left" during an event, "in 8m" from 10 minutes before, and session time otherwise. If two overlap, the one that started last. A walk nudge takes over as before.
+- **On hover:** what's on or how long you're free, what's next, then the session row as before.
+- **A session** is a stretch at the Mac that ends after 30 minutes away, or a reset (Ethan, 2026-12-23: a long break, such as closing the lid for a while). Before, any 5 minutes away ended it, a walk included. The walk countdown still resets after 5.
+- **Asking:** every 60 seconds while you're at the Mac, and right away when you come back. Offline, it keeps counting down for 15 minutes, then goes back to session time.
+- **Signing in:** **Sign in to Cadence…** in the menu, with the website's email and password. The tokens are in the Keychain and the password isn't kept.
+- **When a calendar fails**, the island doesn't say you're free, and the menu says why.
+
+### Needs a manual check
+- Signing in, quitting and reopening: still signed in
+- Wi-Fi off: the countdown keeps going
+- Hovering over the taller island, and the wider pill next to your menu bar items
+- To try a build against another deployment: `defaults write com.ethan.postureapp cadenceURL https://…` (`defaults delete` to undo)
+
 ## For posture, at the end
 - Add the neutral zone between the tall and slouched samples, sized from the recorded samples.
 - Dorso's AirPods mode is worth a look for lid-closed posture checks.

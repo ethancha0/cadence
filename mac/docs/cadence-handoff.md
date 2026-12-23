@@ -1,5 +1,7 @@
 # Handoff: put Cadence in the notch
 
+> **Out of date in part (2026-12-23).** Steps 0 to 3 are built, see `progress.md`. Ethan then decided to drop Cadence's session mode, so the island only reads the calendar: Steps 4 and 6 and features 7 to 12 no longer apply as written, nor do `live`, `can_start`, or Cadence blocks winning over events.
+
 Written 2026-12-23 in the posture app repo, after reading both codebases. For a Claude Code session opened in the **Cadence** repo.
 
 ## Paste this to start
