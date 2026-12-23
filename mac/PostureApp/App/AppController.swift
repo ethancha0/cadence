@@ -30,6 +30,17 @@ final class AppController {
         }
     }
 
+    /// Whether your calendar, from Cadence, shows in the island.
+    var showsSchedule: Bool {
+        didSet {
+            defaults.set(showsSchedule, forKey: Keys.showsSchedule)
+            askForAgenda(now: .now)
+            updateIsland(now: .now)
+        }
+    }
+    /// What Cadence last said. Only ever shown: the walk timer and the nudges don't depend on it.
+    private(set) var schedule = AgendaFeed.State.signedOut
+
     var watchesMouth: Bool {
         didSet {
             defaults.set(watchesMouth, forKey: Keys.watchesMouth)
@@ -48,12 +59,14 @@ final class AppController {
         static let watchesMouth = "watchesMouth"
         static let takesPhotos = "takesPhotos"
         static let showsSession = "showsSession"
+        static let showsSchedule = "showsSchedule"
         static let walkMinutes = "walkMinutes"
         static let ignoredMicApps = "ignoredMicApps"
     }
 
     @ObservationIgnored private var nudges = NudgeManager()
     @ObservationIgnored private var mouth = MouthCheck()
+    @ObservationIgnored private var agendaFeed = AgendaFeed()
     /// The mouth nudge on screen. The flag is nil when it's only a preview.
     @ObservationIgnored private var mouthNudge: (flag: Flag?, photo: Data?)?
     @ObservationIgnored private var lastPhotoCleanup: Date?
@@ -68,13 +81,14 @@ final class AppController {
     private let watch: any CameraWatching
     private let island: any IslandPresenting
     private let walkBreak: any WalkBreakPresenting
+    private let agenda: any AgendaSource
     private let store: LogStore?
     private let defaults: UserDefaults
 
     init(
         presence: any PresenceSource, microphone: any MicrophoneSource, cameras: any CameraSource,
         notifier: any CameraNotifying, watch: any CameraWatching, island: any IslandPresenting,
-        walkBreak: any WalkBreakPresenting, store: LogStore?, defaults: UserDefaults = .standard, now: Date = .now
+        walkBreak: any WalkBreakPresenting, agenda: any AgendaSource, store: LogStore?, defaults: UserDefaults = .standard, now: Date = .now
     ) {
         self.presence = presence
         self.microphone = microphone
@@ -83,12 +97,14 @@ final class AppController {
         self.watch = watch
         self.island = island
         self.walkBreak = walkBreak
+        self.agenda = agenda
         self.store = store
         self.defaults = defaults
         let saved = defaults.integer(forKey: Keys.walkMinutes)
         let minutes = saved > 0 ? saved : 45
         walkMinutes = minutes
         showsSession = defaults.object(forKey: Keys.showsSession) as? Bool ?? true
+        showsSchedule = defaults.object(forKey: Keys.showsSchedule) as? Bool ?? true
         watchesMouth = defaults.object(forKey: Keys.watchesMouth) as? Bool ?? true
         takesPhotos = defaults.object(forKey: Keys.takesPhotos) as? Bool ?? true
         timer = WalkTimer(rules: .init(interval: TimeInterval(minutes * 60)), now: now)
@@ -131,6 +147,7 @@ final class AppController {
             notifier.notifyNoCamera()
         }
 
+        askForAgenda(now: now)
         nudges.update(micUsers: microphone.currentUsers(), now: now)
         updateWalkNudge(now: now)
         watchMouth(canSeeYou: reading.isAvailable && timer.isPresent, now: now)
@@ -262,6 +279,28 @@ final class AppController {
         updateIsland(now: now)
     }
 
+    // MARK: Schedule
+
+    /// The answer comes later. Until then the last one keeps counting down.
+    private func askForAgenda(now: Date) {
+        let question = agendaFeed.ask(account: showsSchedule ? agenda.email : nil, isPresent: timer.isPresent, now: now)
+        if schedule != agendaFeed.state { schedule = agendaFeed.state }
+        guard let question else { return }
+        let started = Date.now, account = agenda.email
+        agenda.fetch { [weak self] in
+            // Dropped if you signed out while it was on its way.
+            guard let self, agenda.email == account else { return }
+            agendaArrived($0, for: question, now: now + Date.now.timeIntervalSince(started))
+        }
+    }
+
+    private func agendaArrived(_ agenda: Agenda?, for question: Int, now: Date) {
+        agendaFeed.answer(question, agenda, now: now)
+        guard schedule != agendaFeed.state else { return }
+        schedule = agendaFeed.state
+        updateIsland(now: now)
+    }
+
     // MARK: Mouth
 
     private func watchMouth(canSeeYou: Bool, now: Date) {
@@ -312,7 +351,9 @@ final class AppController {
         let isPrompting = timer.phase == .prompting
         // The dimmed screen has its own countdown.
         if case .walking = timer.phase { return island.update(nil) }
-        guard showsSession || isPrompting || mouthNudge != nil else { return island.update(nil) }
+        let schedule = showsSchedule ? ScheduleText.island(schedule, now: now) : nil
+        // With session time off, something on your calendar still brings the island out.
+        guard showsSession || isPrompting || mouthNudge != nil || schedule?.pill != nil else { return island.update(nil) }
         let nudge: IslandContent.Nudge? = if let mouthNudge {
             .mouth(photo: mouthNudge.photo)
         } else {
@@ -324,7 +365,8 @@ final class AppController {
             detail: MenuText.status(
                 phase: timer.phase, timeLeft: timer.timeLeft, isPaused: timer.isPaused, hold: hold, now: now
             ),
-            nudge: nudge
+            nudge: nudge,
+            schedule: schedule
         ))
     }
 }

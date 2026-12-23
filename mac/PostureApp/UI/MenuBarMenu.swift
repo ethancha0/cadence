@@ -4,6 +4,7 @@ import os
 
 struct MenuBarMenu: View {
     @Bindable var app: AppController
+    let account: CadenceAccount
     @Environment(\.openWindow) private var openWindow
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
 
@@ -21,6 +22,7 @@ struct MenuBarMenu: View {
         ))
         Text(MenuText.today(active: app.activeToday, breaks: app.breaksToday))
         Text(MenuText.camera(app.camera, app.cameraState))
+        if account.isSignedIn, app.showsSchedule { Text(ScheduleText.menu(app.schedule, now: .now)) }
         Button("Stats…") {
             NSApp.activate()
             openWindow(id: StatsView.windowID)
@@ -45,8 +47,13 @@ struct MenuBarMenu: View {
         Toggle("Watch for an open mouth", isOn: $app.watchesMouth)
         Toggle("Take photos for mouth nudges", isOn: $app.takesPhotos).disabled(!app.watchesMouth)
         Toggle("Show session time in the notch", isOn: $app.showsSession)
+        Toggle("Show Cadence in the notch", isOn: $app.showsSchedule)
         Toggle("Open at login", isOn: $opensAtLogin)
             .onChange(of: opensAtLogin) { _, isOn in setOpensAtLogin(isOn) }
+        Button(account.isSignedIn ? "Cadence account…" : "Sign in to Cadence…") {
+            NSApp.activate()
+            openWindow(id: SignInView.windowID)
+        }
         Divider()
         Button("Quit Posture App") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }

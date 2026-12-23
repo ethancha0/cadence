@@ -18,6 +18,14 @@ nonisolated struct IslandContent: Equatable {
         }
     }
 
+    /// Your calendar, already worded.
+    struct Schedule: Equatable {
+        /// Beside the notch, such as "22m left". Nil keeps session time there.
+        var pill: String?
+        var title: String
+        var detail: String
+    }
+
     /// Whole minutes at the Mac this session.
     var minutes: Int
     var activity: Activity
@@ -25,10 +33,16 @@ nonisolated struct IslandContent: Equatable {
     var detail: String
     /// Set while a nudge is waiting for an answer.
     var nudge: Nudge?
+    /// Nil when Cadence isn't shown.
+    var schedule: Schedule?
 
     var isWalkDue: Bool { nudge?.kind == .walk }
 
-    var shortTime: String { minutes < 1 ? "<1m" : "\(minutes)m" }
+    /// The one thing beside the notch. A nudge keeps session time there.
+    var pill: String { schedulePill ?? shortTime }
+    var schedulePill: String? { nudge == nil ? schedule?.pill : nil }
+
+    var shortTime: String { minutes < 1 ? "<1m" : ScheduleText.length(TimeInterval(minutes * 60)) }
     var longTime: String {
         minutes < 1 ? "less than a minute" : minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h \(minutes % 60) min"
     }
@@ -64,7 +78,7 @@ struct IslandView: View {
             switch model.presentation {
             case .hidden: EmptyView()
             case .compact: compact.transition(.opacity)
-            case .expanded, .photo: opened.transition(.opacity.combined(with: .scale(scale: 0.85, anchor: .top)))
+            case .expanded, .scheduled, .photo: opened.transition(.opacity.combined(with: .scale(scale: 0.85, anchor: .top)))
             }
         }
         .frame(width: size.width, height: size.height, alignment: .top)
@@ -90,21 +104,42 @@ struct IslandView: View {
         HStack {
             figure(height: 18)
             Spacer()
-            Text(content.shortTime)
+            Text(content.pill)
                 .monospacedDigit()
-                .foregroundStyle(content.isWalkDue ? Self.orange : content.activity == .paused ? .white.opacity(0.5) : .white)
+                .foregroundStyle(pillColor)
         }
         .font(.system(size: 13, weight: .semibold))
         .lineLimit(1)
         .padding(.horizontal, 12)
         .frame(height: model.geometry.top.height)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("At your Mac for \(content.longTime). \(content.detail)")
+        .accessibilityLabel(spokenLabel)
+    }
+
+    private var pillColor: Color {
+        if content.isWalkDue { return Self.orange }
+        // Pausing stops session time, not your calendar.
+        return content.activity == .paused && content.schedulePill == nil ? .white.opacity(0.5) : .white
+    }
+
+    private var spokenLabel: String {
+        let session = "At your Mac for \(content.longTime). \(content.detail)"
+        guard let schedule = content.schedule else { return session }
+        return "\(schedule.title). \(schedule.detail). \(session)"
     }
 
     private var opened: some View {
         Group {
-            if case .mouth(let photo) = content.nudge { mouth(photo) } else { session }
+            if case .mouth(let photo) = content.nudge {
+                mouth(photo)
+            } else if model.presentation == .scheduled, let schedule = content.schedule {
+                VStack(spacing: 0) {
+                    scheduleRow(schedule).frame(height: NotchGeometry.scheduleHeight)
+                    session.frame(height: NotchGeometry.Presentation.expanded.rowHeight)
+                }
+            } else {
+                session
+            }
         }
         .lineLimit(1)
         .padding(.horizontal, 20)
@@ -137,6 +172,27 @@ struct IslandView: View {
             .fixedSize()
             .allowsHitTesting(model.isArmed)
         }
+    }
+
+    private func scheduleRow(_ schedule: IslandContent.Schedule) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "calendar")
+                .font(.system(size: 18))
+                .foregroundStyle(.white.opacity(0.65))
+                // As wide as the figure below it, so the text lines up.
+                .frame(width: 34 * 0.8)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(schedule.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                Text(schedule.detail).font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
+            }
+            .monospacedDigit()
+            Spacer(minLength: 0)
+            if let pill = schedule.pill {
+                Text(pill).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).monospacedDigit().fixedSize()
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var session: some View {

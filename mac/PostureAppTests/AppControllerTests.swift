@@ -4,7 +4,7 @@ import Testing
 @testable import PostureApp
 
 @MainActor private final class Fakes: PresenceSource, MicrophoneSource, CameraSource, CameraNotifying, IslandPresenting,
-    CameraWatching {
+    CameraWatching, AgendaSource {
     var isTyping = true
     var lastInput = Date(timeIntervalSinceReferenceDate: 0)
     var micUsers: [MicUser] = []
@@ -32,6 +32,18 @@ import Testing
         looks.append((takesPhoto, lastInput))
         duringLook()
         completion(CameraLook(burst: mouthBurst(gap: mouthIsOpen ? 0.03 : 0.002), photo: takesPhoto ? Data([1]) : nil))
+    }
+    /// Nobody is signed in to Cadence unless a test says so.
+    var email: String?
+    /// What Cadence answers. Nil when it can't be reached.
+    var agenda: Agenda?
+    var fetches = 0
+    /// Holds answers back until they're sent by hand.
+    var holdsAnswers = false
+    var waiting: [(Agenda?) -> Void] = []
+    func fetch(completion: @escaping (Agenda?) -> Void) {
+        fetches += 1
+        if holdsAnswers { waiting.append(completion) } else { completion(agenda) }
     }
     func notifyNoCamera() { notices += 1 }
     func update(_ content: IslandContent?) { island = content }
@@ -61,7 +73,7 @@ import Testing
         store = try LogStore(folder: nil)
         app = AppController(
             presence: fakes, microphone: fakes, cameras: fakes, notifier: fakes, watch: fakes, island: fakes,
-            walkBreak: walkBreak,
+            walkBreak: walkBreak, agenda: fakes,
             store: store, defaults: defaults, now: start
         )
     }
@@ -167,6 +179,7 @@ import Testing
     }
 
     @Test func theIslandShowsTheSessionAllAlong() {
+        app.showsSchedule = false
         run(from: 0, to: 12)
         #expect(fakes.island == IslandContent(minutes: 12, activity: .counting, detail: "Walk in 33 min"))
         fakes.isTyping = false
@@ -198,6 +211,113 @@ import Testing
         #expect(fakes.island?.minutes == 15)
         fakes.onAction(.reset)
         #expect(fakes.island?.minutes == 0)
+    }
+
+    // MARK: Schedule
+
+    /// Starts and ends are minutes from the start of the test.
+    private func agenda(_ items: (String, Double, Double)...) -> Agenda {
+        Agenda(items: items.map { .init(id: $0.0, title: $0.0, start: start + $0.1 * 60, end: start + $0.2 * 60) })
+    }
+
+    @Test func theCalendarCountsDownBesideTheNotch() {
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda(("LeetCode", 20, 40))
+        run(from: 0, to: 9)
+        #expect(fakes.island?.pill == "9m")
+        #expect(fakes.island?.schedule?.pill == nil)
+        run(from: 9, to: 12)
+        #expect(fakes.island?.pill == "in 8m")
+        run(from: 12, to: 20)
+        #expect(fakes.island?.pill == "20m left")
+        #expect(fakes.island?.schedule?.title == "LeetCode")
+        // Session time is still there for the hover view.
+        #expect(fakes.island?.minutes == 20)
+        run(from: 20, to: 40)
+        #expect(fakes.island?.pill == "40m")
+    }
+
+    @Test func asksOnceAMinuteAndOnlyWhileYouAreThere() {
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda()
+        run(from: 0, to: 10)
+        #expect(fakes.fetches == 10)
+        fakes.isTyping = false
+        run(from: 10, to: 12)
+        let before = fakes.fetches
+        run(from: 12, to: 20)
+        #expect(fakes.fetches == before)
+        fakes.isTyping = true
+        app.tick(now: start + 20 * 60 + 5)
+        #expect(fakes.fetches == before + 1)
+    }
+
+    @Test func aDeadConnectionKeepsCountingThenGivesUp() {
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda(("Class", 0, 60))
+        run(from: 0, to: 1)
+        fakes.agenda = nil
+        run(from: 1, to: 14)
+        #expect(fakes.island?.pill == "46m left")
+        run(from: 14, to: 18)
+        #expect(fakes.island?.pill == "18m")
+        #expect(fakes.island?.schedule?.title == "Can’t reach Cadence")
+    }
+
+    @Test func theWalkNudgeTakesOverThePill() {
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda(("Class", 0, 90))
+        run(from: 0, to: 44)
+        #expect(fakes.island?.pill == "46m left")
+        run(from: 44, to: 45)
+        #expect(fakes.shown?.nudge == .walk(snoozeMinutes: 5))
+        #expect(fakes.island?.pill == "45m")
+    }
+
+    @Test func theWalkTimerDoesNotWaitForCadence() {
+        fakes.email = "me@example.com"
+        fakes.holdsAnswers = true
+        run(from: 0, to: 45)
+        // The first question was never answered, so there's no second.
+        #expect(fakes.fetches == 1)
+        #expect(fakes.shown?.nudge == .walk(snoozeMinutes: 5))
+    }
+
+    @Test func signingOutForgetsTheCalendarEvenIfItsStillOnItsWay() {
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda(("Class", 0, 60))
+        run(from: 0, to: 1)
+        #expect(fakes.island?.pill == "59m left")
+        fakes.holdsAnswers = true
+        run(from: 1, to: 3)
+        fakes.email = nil
+        fakes.waiting.last?(fakes.agenda)
+        run(from: 3, to: 4)
+        #expect(app.schedule == .signedOut)
+        #expect(fakes.island?.pill == "4m")
+    }
+
+    @Test func switchingCadenceOffStopsAsking() {
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda(("Class", 0, 60))
+        run(from: 0, to: 1)
+        app.showsSchedule = false
+        let before = fakes.fetches
+        run(from: 1, to: 5)
+        #expect(fakes.fetches == before)
+        #expect(fakes.island?.schedule == nil)
+    }
+
+    @Test func withSessionTimeOffOnlySomethingOnShowsTheIsland() {
+        app.showsSession = false
+        fakes.email = "me@example.com"
+        fakes.agenda = agenda(("Class", 20, 30))
+        run(from: 0, to: 9)
+        #expect(fakes.island == nil)
+        run(from: 9, to: 11)
+        #expect(fakes.island?.pill == "in 9m")
+        run(from: 11, to: 31)
+        #expect(fakes.island == nil)
     }
 
     // MARK: Mouth
@@ -356,9 +476,10 @@ import Testing
 
     @Test func growsFromTheNotch() {
         #expect(notched.size(.hidden) == CGSize(width: 220, height: 38))
-        #expect(notched.size(.compact) == CGSize(width: 332, height: 38))
+        #expect(notched.size(.compact) == CGSize(width: 360, height: 38))
         #expect(notched.size(.expanded).height == 106)
         #expect(notched.size(.photo).height == 146)
+        #expect(notched.size(.scheduled).height == 158)
     }
 
     @Test func dropsFromTheTopEdgeWithoutANotch() {
@@ -378,7 +499,7 @@ import Testing
     /// The window crops the canvas, so anything bigger would be cut off.
     @Test func everySizeFitsOnTheCanvas() {
         for geometry in [notched, plain] {
-            for presentation in [NotchGeometry.Presentation.hidden, .compact, .expanded, .photo] {
+            for presentation in [NotchGeometry.Presentation.hidden, .compact, .expanded, .scheduled, .photo] {
                 let window = geometry.panelFrame(presentation, in: CGRect(x: 0, y: 0, width: 2056, height: 1329))
                 #expect(window.width <= NotchGeometry.canvas.width)
                 #expect(window.height <= NotchGeometry.canvas.height)
@@ -395,17 +516,32 @@ import Testing
     }
 
     /// Draws each state offscreen and saves it, so it can be checked without covering the display.
-    @Test(arguments: [true, false], ["session", "paused", "nudge", "mouth", "mouth-no-photo"])
+    @Test(arguments: [true, false], ["session", "paused", "nudge", "mouth", "mouth-no-photo", "current", "long", "upcoming", "free", "signed-out"])
     func rendersToAnImage(hasNotch: Bool, state: String) throws {
         let geometry = hasNotch ? notched : plain
         let content = switch state {
         case "session": IslandContent(minutes: 23, activity: .counting, detail: "Walk in 22 min")
         case "paused": IslandContent(minutes: 105, activity: .paused, detail: "Timer paused")
+        case "current": IslandContent(minutes: 102, activity: .counting, detail: "Walk in 22 min", schedule: .init(
+            pill: "22m left", title: "LeetCode", detail: "Until 2:30 · Next: Dinner at 7:00"
+        ))
+        case "long": IslandContent(minutes: 754, activity: .paused, detail: "Walk due · waiting, Google Chrome is using the mic", schedule: .init(
+            pill: "10h 42m", title: "Introduction to Programming Language Concepts, discussion section 7",
+            detail: "Until 12:50 · Next: Office hours with the teaching assistants tomorrow at 11:00"
+        ))
+        case "upcoming": IslandContent(minutes: 23, activity: .counting, detail: "Walk in 22 min", schedule: .init(
+            pill: "in 10m", title: "LeetCode", detail: "Starts in 10m, at 2:00"
+        ))
+        case "free": IslandContent(minutes: 23, activity: .counting, detail: "Walk in 22 min", schedule: .init(
+            title: "Free until 2:00", detail: "Next: LeetCode at 2:00"
+        ))
+        case "signed-out": IslandContent(minutes: 23, activity: .counting, detail: "Walk in 22 min", schedule: ScheduleText.island(.signedOut, now: .now))
         case "mouth": IslandContent(minutes: 23, activity: .counting, detail: "", nudge: .mouth(photo: try samplePhoto()))
         case "mouth-no-photo": IslandContent(minutes: 23, activity: .counting, detail: "", nudge: .mouth(photo: nil))
         default: IslandContent(minutes: 45, activity: .counting, detail: "Walk due", nudge: .walk(snoozeMinutes: 5))
         }
-        for presentation in [NotchGeometry.Presentation.compact, state.hasPrefix("mouth") ? .photo : .expanded] {
+        let opened: NotchGeometry.Presentation = state.hasPrefix("mouth") ? .photo : content.schedule == nil ? .expanded : .scheduled
+        for presentation in [.compact, opened] {
             let model = IslandModel(content: content, geometry: geometry, onAction: { _ in })
             model.presentation = presentation
             try saveImage(

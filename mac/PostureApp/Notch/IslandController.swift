@@ -45,7 +45,10 @@ final class IslandController: IslandPresenting {
         // Back to a walk nudge that already dropped down: it can wait its turn beside the notch.
         case (.walk, nil), (.mouth, nil), (.mouth, .walk):
             collapse()
-        case (nil, nil), (.walk, .walk), (.mouth, .mouth):
+        case (nil, nil):
+            // Your calendar may arrive, or go away, while you're looking.
+            if model.presentation.isOpen, model.presentation != openPresentation { present(openPresentation, resizing: true) }
+        case (.walk, .walk), (.mouth, .mouth):
             break
         }
     }
@@ -86,7 +89,7 @@ final class IslandController: IslandPresenting {
     private func expand() {
         guard let model else { return }
         openedByHover = false
-        let presentation: NotchGeometry.Presentation = model.content.nudge?.kind == .mouth ? .photo : .expanded
+        let presentation = openPresentation
         place(presentation)
         present(presentation)
         arming?.cancel()
@@ -121,8 +124,8 @@ final class IslandController: IslandPresenting {
     private func hoverChanged(_ isInside: Bool) {
         guard let model else { return }
         switch (model.presentation, isInside) {
-        case (.expanded, true), (.photo, true): next?.cancel()
-        case (.expanded, false), (.photo, false):
+        case (.expanded, true), (.scheduled, true), (.photo, true): next?.cancel()
+        case (.expanded, false), (.scheduled, false), (.photo, false):
             if hasNudge, !openedByHover {
                 after(timing.nudgeStaysOpenAfterHover) { $0.collapse() }
             } else {
@@ -151,6 +154,15 @@ final class IslandController: IslandPresenting {
 
     private var hasNudge: Bool { model?.content.nudge != nil }
 
+    /// How it looks when it's open. A nudge has the island to itself.
+    private var openPresentation: NotchGeometry.Presentation {
+        switch model?.content.nudge?.kind {
+        case .mouth: .photo
+        case .walk: .expanded
+        case nil: model?.content.schedule == nil ? .expanded : .scheduled
+        }
+    }
+
     /// The display with the pointer on it, so a nudge appears where you're looking.
     private static var currentScreen: NSScreen? {
         NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? .main
@@ -175,7 +187,10 @@ final class IslandController: IslandPresenting {
         panel.setFrame(model.geometry.panelFrame(presentation, in: screen.frame), display: true)
     }
 
-    private func present(_ presentation: NotchGeometry.Presentation) {
+    /// - Parameter resizing: for a change of size while it's open. The window grows first, so nothing is cut off,
+    ///   and shrinks with the next collapse.
+    private func present(_ presentation: NotchGeometry.Presentation, resizing: Bool = false) {
+        if resizing, let model, presentation.rowHeight > model.presentation.rowHeight { place(presentation) }
         let animation: Animation = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             ? .easeOut(duration: 0.15)
             : presentation.isOpen ? .spring(duration: 0.5, bounce: 0.25) : .spring(duration: 0.4, bounce: 0)

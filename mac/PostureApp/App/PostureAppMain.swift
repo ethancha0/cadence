@@ -7,10 +7,16 @@ struct PostureAppMain: App {
 
     var body: some Scene {
         MenuBarExtra("Posture App", systemImage: "figure.walk") {
-            MenuBarMenu(app: appDelegate.app)
+            MenuBarMenu(app: appDelegate.app, account: appDelegate.account)
         }
         Window("Stats", id: StatsView.windowID) {
             StatsView { appDelegate.app.stats(days: $0) }
+        }
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        Window("Cadence", id: SignInView.windowID) {
+            SignInView(account: appDelegate.account)
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
@@ -32,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let cameras = CameraFinder()
     private lazy var store = Self.openStore()
 
+    /// Tests launch the app too, and mustn't read the Keychain.
+    private(set) lazy var account = CadenceAccount(
+        server: CadenceAccount.server(from: .standard), web: Web(), vault: Self.isTesting ? MemoryVault() : KeychainVault()
+    )
     private(set) lazy var app = AppController(
         presence: presence,
         microphone: MicrophoneUse(),
@@ -40,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watch: CameraWatch(),
         island: IslandController(),
         walkBreak: WalkBreakController(),
+        agenda: account,
         store: store
     )
     private(set) lazy var cameraTest = {
