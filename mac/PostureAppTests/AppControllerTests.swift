@@ -534,7 +534,7 @@ import Testing
             detail: "Until 12:50 · Next: Office hours with the teaching assistants tomorrow at 11:00"
         ))
         case "upcoming": IslandContent(minutes: 23, activity: .counting, detail: "Walk in 22 min", schedule: .init(
-            pill: "in 10m", title: "LeetCode", detail: "Starts in 10m, at 2:00"
+            pill: "in 10m", title: "LeetCode", detail: "Starts at 2:00"
         ))
         case "free": IslandContent(minutes: 23, activity: .counting, detail: "Walk in 22 min", schedule: .init(
             title: "Free until 2:00", detail: "Next: LeetCode at 2:00"

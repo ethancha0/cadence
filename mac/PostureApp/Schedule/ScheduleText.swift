@@ -53,8 +53,10 @@ nonisolated enum ScheduleText {
                 detail: "Until \(clock(item.end, style))\(after)"
             )
         case .upcoming(let item):
-            let startsIn = "in \(length(item.start.timeIntervalSince(now)))"
-            return .init(pill: startsIn, title: item.title, detail: "Starts \(startsIn), \(at(item.start, now: now, style: style))")
+            return .init(
+                pill: "in \(length(item.start.timeIntervalSince(now)))", title: item.title,
+                detail: "Starts \(at(item.start, now: now, style: style))"
+            )
         case .none:
             // A calendar that didn't load may hold something, so don't promise free time.
             if agenda.calendarError != nil {

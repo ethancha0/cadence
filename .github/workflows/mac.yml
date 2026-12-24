@@ -27,18 +27,19 @@ jobs:
         run: ls -d /Applications/Xcode*.app; xcodebuild -version; swift --version
       - name: Build and test
         run: |
-          set -o pipefail
-          xcodebuild -scheme PostureApp -destination 'platform=macOS' -derivedDataPath build \
-            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test 2>&1 | tee xcodebuild.log \
-            | grep -E "error:|warning: |✘|✔ Test run|Test run with|Suite .* failed|\*\* |recorded an issue|IMAGE" || true
-          grep -q "\*\* TEST SUCCEEDED \*\*" xcodebuild.log
+          if xcodebuild -scheme PostureApp -destination 'platform=macOS' -derivedDataPath build \
+            -resultBundlePath result.xcresult \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test > xcodebuild.log 2>&1
+          then grep -E "warning: .*swift|Test run with|\*\* " xcodebuild.log
+          else
+            grep -E "error: |\*\* " xcodebuild.log
+            xcrun xcresulttool get test-results summary --path result.xcresult || true
+            exit 1
+          fi
       # What the island looks like, drawn offscreen by the tests from made-up data.
       - name: Collect the rendered islands
         if: always()
         run: mkdir -p shots && find "$TMPDIR" -maxdepth 1 -name '*.png' -exec cp {} shots/ \;
-      - name: TEMPORARY print the islands
-        if: always()
-        run: cd shots && for f in island-notch-*.png island-plain-current-*.png; do echo "PNG $f $(base64 -i "$f" | tr -d '\n')"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

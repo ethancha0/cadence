@@ -64,7 +64,7 @@ struct ScheduleTextTests {
         ))
         #expect(island(item("Work", -8, 101.5)) == .init(pill: "1h 42m", title: "Work", detail: "Until 2:41"))
         #expect(island(item("LeetCode", 7.5, 60)) == .init(
-            pill: "in 8m", title: "LeetCode", detail: "Starts in 8m, at 1:07"
+            pill: "in 8m", title: "LeetCode", detail: "Starts at 1:07"
         ))
     }
 
