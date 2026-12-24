@@ -76,7 +76,11 @@ nonisolated enum ScheduleText {
 
     /// "2:00", or "14:00" for people who use that.
     private static func clock(_ date: Date, _ style: Date.FormatStyle) -> String {
-        date.formatted(style.hour(.defaultDigits(amPM: .omitted)).minute())
+        // `.hour(.defaultDigits(amPM: .omitted))` writes "02:00", so take AM and PM out afterwards.
+        let text = date.formatted(style.hour().minute().attributed)
+        return text.runs.filter { $0.foundation.dateField != .amPM }
+            .map { String(text[$0.range].characters) }.joined()
+            .trimmingCharacters(in: .whitespaces)
     }
 
     private static func isToday(_ date: Date, now: Date, style: Date.FormatStyle) -> Bool {

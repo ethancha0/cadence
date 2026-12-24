@@ -91,6 +91,12 @@ struct ScheduleTextTests {
         #expect(ScheduleText.island(.waiting, now: now) == nil)
     }
 
+    @Test func keepsA24HourClock() {
+        let german = Date.FormatStyle(locale: Locale(identifier: "de_DE"), timeZone: style.timeZone)
+        let state = AgendaFeed.State.ready(Agenda(items: [item("LeetCode", 60, 90)]))
+        #expect(ScheduleText.island(state, now: now, style: german)?.title == "Free until 14:00")
+    }
+
     @Test func neverRoundsDownToNothing() {
         #expect(ScheduleText.length(1) == "1m")
         #expect(ScheduleText.length(99 * 60) == "99m")
