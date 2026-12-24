@@ -1,0 +1,9 @@
+.DS_Store
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+default.profraw
+
+# Separate open-source clone, kept for reference
+dorso/

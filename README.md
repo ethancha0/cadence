@@ -160,7 +160,9 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `lib/backend.ts` | Supabase backend, plus a localStorage backend for demo mode. |
 | `components/SwitchOverlay.tsx` | The full-screen hard stop. Rendered from the root layout, so it appears on any page. |
 | `app/(app)/week/page.tsx` | The Week page: calendar events in colour, translucent timeblocks you drag on, move and resize. Each timeblock is a `planned_sessions` row; **Plan & start** fills the Plan page from it. |
-| `app/api/calendar/route.ts`, `lib/ical.ts` | Reads the user's iCal feeds server-side and expands recurring events for the requested range. |
+| `app/api/calendar/route.ts`, `lib/load-calendars.ts`, `lib/ical.ts` | Reads the user's calendars server-side and expands recurring events for the requested range. |
+| `app/api/agenda/route.ts`, `lib/agenda.ts`, `lib/supabase/bearer.ts` | The Mac app's view of the next 24 hours: calendar events and Week blocks as one list. Signed in by token instead of cookies. |
+| `mac/` | The Mac app (Swift). It shares the account and data, not code. |
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `pnpm test` runs the row logic's tests. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
@@ -175,6 +177,10 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 - **Quick notes** are saved on the block (`quick_notes`) and prefill the hard-stop form. Hard-stop drafts are kept in localStorage until submitted.
 - **Block end** plays a chime and shows a system notification if you allowed notifications (you're asked when you begin a session). Phone push notifications aren't implemented.
 - **Require a note at hard stop** is a setting (Settings → Hard stop), on by default.
+
+## Mac app
+
+`mac/` is a native menu bar app that sits beside the MacBook notch: a walk timer, an open-mouth nudge, and your calendar ("22m left", "in 8m"). It reads `GET /api/agenda` with your Cadence sign-in. See `mac/CLAUDE.md` to build it and `mac/docs/progress.md` for how it works.
 
 ## Desktop overlay (macOS)
 
