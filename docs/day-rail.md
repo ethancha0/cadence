@@ -1,5 +1,7 @@
 # Day rail · v1 handoff
 
+> Kept for history. The `/day` page is now the Week page, and reminders are texts instead of Discord (`supabase/text-reminders.sql`).
+
 Plan *when* sessions happen, not just what goes in them, and get reminded on Discord when one is due.
 
 **Design:** the "Cadence — Day Planning & Accountability" canvas (private: https://claude.ai/artifact/VwRXpWHWk9fcRz4CTKxQ6v). The artboards for this work:

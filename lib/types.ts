@@ -45,6 +45,8 @@ export interface Session {
   ended_at: string | null;
   pro: string | null;
   delta: string | null;
+  /** Who began it; absent = the app. supabase/text-reminders.sql moves "text" and "claude" sessions along with no window open. */
+  source?: "app" | "claude" | "text";
 }
 
 export interface QuickNote {

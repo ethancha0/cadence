@@ -9,6 +9,7 @@
 // SUPABASE_URL and the secret key (SUPABASE_SECRET_KEYS, or the legacy SUPABASE_SERVICE_ROLE_KEY) are provided by Supabase.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { accessToken, parseServiceAccount } from "../_shared/google-auth.ts";
+import { sameSecret, serviceKey } from "../_shared/server.ts";
 import { a1, type DaySummary, parseGoals, parseRows, placeRow, rowRequests } from "../_shared/sheet.ts";
 
 const TAB = Deno.env.get("CADENCE_SHEET_TAB") ?? "Tasks";
@@ -24,13 +25,6 @@ interface Due {
   sheet_id: string;
   sheet_row: number | null;
   summary: DaySummary;
-}
-
-function sameSecret(a: string, b: string): boolean {
-  const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
-  return diff === 0;
 }
 
 /** Google's errors, in words that say what to fix. */
@@ -75,19 +69,6 @@ async function writeDay(token: string, email: string, d: Due): Promise<{ row: nu
   });
   if (!write.ok) throw await sheetsError(write, d.sheet_id, email);
   return { row: place.row, note: `${place.how} row ${place.row}: ${s.status}` };
-}
-
-/** The new secret key if the project has one, else the legacy service_role key (both bypass RLS). */
-function serviceKey(): string {
-  try {
-    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}") as Record<string, string>;
-    if (keys.default) return keys.default;
-  } catch {
-    // Malformed: fall through to the legacy key.
-  }
-  const legacy = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  if (!legacy) throw new Error("No secret key: Supabase sets SUPABASE_SECRET_KEYS or SUPABASE_SERVICE_ROLE_KEY for Edge Functions.");
-  return legacy;
 }
 
 Deno.serve(async (req) => {

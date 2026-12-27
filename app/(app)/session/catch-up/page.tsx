@@ -35,7 +35,7 @@ function CatchUp({ p, now }: { p: PlannedSession; now: number }) {
     setBusy(true);
     const rest = [...split];
     const [chosen] = rest.splice(current, 1);
-    const err = await beginSession([chosen, ...rest], { planned: p, startedAt: new Date(sinceMs).toISOString() });
+    const err = await beginSession([chosen, ...rest], { planned: p, startedAt: new Date(sinceMs).toISOString(), source: "text" });
     setBusy(false);
     if (err) setMsg(err);
     else router.push("/session");

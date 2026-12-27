@@ -38,7 +38,7 @@ function Start({ p, now }: { p: PlannedSession; now: number }) {
   // Opening this page never starts anything: only the button does.
   const start = async () => {
     setBusy(true);
-    const err = await beginSession(split, { planned: p });
+    const err = await beginSession(split, { planned: p, source: "text" });
     setBusy(false);
     if (err) setMsg(err);
     else router.push("/session");
@@ -81,7 +81,7 @@ function Start({ p, now }: { p: PlannedSession; now: number }) {
         })}
         {!split.length && (
           <p className="text-muted">
-            No open tasks in {p.category_id ? catName(p.category_id) : "this session"}. <Link href="/tasks">Add one on Tasks</Link>.
+            No open tasks in this session. <Link href="/tasks">Add one on Tasks</Link>.
           </p>
         )}
       </section>

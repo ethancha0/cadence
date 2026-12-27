@@ -5,6 +5,7 @@ import { Suspense, useEffect, useState } from "react";
 import { CalendarSettings } from "@/components/CalendarSettings";
 import { ClaudeSettings } from "@/components/ClaudeSettings";
 import { SheetSettings } from "@/components/SheetSettings";
+import { TextSettings } from "@/components/TextSettings";
 import { chime, notifyPermission, requestNotifyPermission, testNotify, type NotifyPermission, type TestResult } from "@/lib/alerts";
 import { resetLocalDemo } from "@/lib/backend";
 import { useStore } from "@/lib/store";
@@ -63,6 +64,8 @@ export default function SettingsPage() {
         <Suspense>
           <CalendarSettings />
         </Suspense>
+
+        <TextSettings />
 
         <SheetSettings />
 

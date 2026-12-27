@@ -35,6 +35,11 @@ export function minutesLeft(p: Pick<PlannedSession, "starts_at" | "ends_at">, no
   return Math.max(0, Math.floor((Date.parse(p.ends_at) - from) / 6e4 / 5) * 5);
 }
 
+/** Stands in for a task when a timeblock's category has no open ones. Its empty id becomes a null task_id once started. */
+const noTask = (category_id: string, title: string): Task => ({
+  id: "", category_id, title, priority: "medium", due_date: null, done_at: null, created_at: "", updated_at: "",
+});
+
 /** Seconds worked in a block so far (wall-clock based, survives reloads). */
 export function elapsedSeconds(b: Block, now = Date.now()): number {
   return b.spent_seconds + (b.resumed_at ? Math.max(0, (now - Date.parse(b.resumed_at)) / 1000) : 0);
@@ -291,25 +296,32 @@ function useStoreValue({ poll }: StoreOptions = {}) {
 
   /**
    * `planned` links the session to that planned row (otherwise to the Week block the plan came from), and
-   * `startedAt` backdates it, for a session caught up from a reminder. Resolves to an error message, or null.
+   * `startedAt` backdates it, for a session caught up from a reminder. `source: "text"` is for the pages reminder links
+   * open: the server then runs the session to its end after the phone locks. Resolves to an error message, or null.
    */
   const beginSession = useCallback(
-    async (split: SplitItem<Task>[], opts: { planned?: PlannedSession; startedAt?: string } = {}): Promise<string | null> => {
+    async (split: SplitItem<Task>[], opts: { planned?: PlannedSession; startedAt?: string; source?: "text" } = {}): Promise<string | null> => {
       if (live) return "Another session is running.";
-      if (!split.length) return "Nothing to start: this category has no open tasks.";
+      if (!split.length) return "Nothing to start: no tasks are picked.";
       primeAlerts();
       const plannedId = opts.planned?.id ?? plan.plannedId;
       const ts = opts.startedAt ?? nowIso();
       const session: Session = { id: uid(), planned_minutes: split.reduce((a, s) => a + s.minutes, 0), started_at: ts, ended_at: null, pro: null, delta: null };
+      // Only sent when it isn't the default, so projects that haven't run supabase/text-reminders.sql can still start.
+      const sourced: Session = opts.source ? { ...session, source: opts.source } : session;
       const blocks: Block[] = split.map((s, i) => ({
-        id: uid(), session_id: session.id, task_id: s.task.id, task_title: s.task.title, category_id: s.task.category_id, position: i,
+        id: uid(), session_id: session.id, task_id: s.task.id || null, task_title: s.task.title, category_id: s.task.category_id, position: i,
         planned_minutes: s.minutes, suggested_minutes: s.suggested, spent_seconds: 0,
         started_at: i === 0 ? ts : null, resumed_at: i === 0 ? ts : null, ended_at: null, quick_notes: [],
       }));
-      setData((d) => ({ ...d, sessions: [...d.sessions, session], blocks: [...d.blocks, ...blocks] }));
-      await track(backend!.insert("sessions", [session]).then(() => backend!.insert("blocks", blocks)));
+      setData((d) => ({ ...d, sessions: [...d.sessions, sourced], blocks: [...d.blocks, ...blocks] }));
+      const saved = backend!.insert("sessions", [sourced]).catch((e: { code?: string; message?: string }) => {
+        if (sourced.source && (e.code === "PGRST204" || /'source'/.test(e.message ?? ""))) return backend!.insert("sessions", [session]);
+        throw e;
+      });
+      await track(saved.then(() => backend!.insert("blocks", blocks)));
       if (plannedId) {
-        const items = split.map((s) => ({ task_id: s.task.id, task_title: s.task.title, category_id: s.task.category_id, minutes: s.minutes, suggested: s.suggested }));
+        const items = split.map((s) => ({ task_id: s.task.id || null, task_title: s.task.title, category_id: s.task.category_id, minutes: s.minutes, suggested: s.suggested }));
         void patch("planned", plannedId, { status: opts.startedAt ? "caught_up" : "started", session_id: session.id, plan: items });
       }
       return null;
@@ -487,7 +499,10 @@ function useStoreValue({ poll }: StoreOptions = {}) {
     [blockTasks],
   );
 
-  /** What a planned session starts with, for the reminder pages: its saved plan, else its block's tasks fitted to the minutes left. */
+  /**
+   * What a planned session starts with, for the reminder pages: its saved plan, else its block's tasks fitted to the
+   * minutes left. A category with no open tasks gets one timed block with no task, named after the label or category.
+   */
   const splitFor = useCallback(
     (p: PlannedSession, now = Date.now()): SplitItem<Task>[] => {
       // Tasks assigned on the Week page have no minutes yet; they're split below like the category's tasks.
@@ -498,8 +513,13 @@ function useStoreValue({ poll }: StoreOptions = {}) {
         });
       }
       const minutes = minutesLeft(p, now);
+      const tasks = blockTasks(p, minutes);
+      if (!tasks.length && p.category_id) {
+        const all = Math.max(10, minutes); // computeSplit's shortest block
+        return [{ task: noTask(p.category_id, p.label || derived.catName(p.category_id)), score: 0, reason: "", suggested: all, minutes: all }];
+      }
       const last = derived.lastSession;
-      return computeSplit(blockTasks(p, minutes), minutes, {
+      return computeSplit(tasks, minutes, {
         lastSession: last ? { planned_minutes: last.planned_minutes, alloc: derived.lastAlloc } : null,
         daysSinceTouched: derived.daysSinceTouched,
       });

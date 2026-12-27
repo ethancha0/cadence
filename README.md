@@ -97,6 +97,37 @@ One-time setup:
 
 Settings shows when Cadence last wrote, and any day it couldn't write with the reason (for example "No access to the Sheet: share it with …", or a goal that isn't in the Goals tab). Function logs are under **Edge Functions → sheet-sync → Logs**. In demo mode the section is disabled.
 
+### Text reminders
+
+Cadence texts you when a block starts, 10 minutes in if you haven't started it, after two misses in a row in a category, on mornings with nothing planned, and at wind-down with a recap. The texts link to the pages that start or skip the block. They name the category, never your tasks, because they pass through a shared number.
+
+It runs with Cadence closed: a Postgres job checks every minute and queues texts in `text_messages`, `pg_net` pings the `cadence-text` Edge Function, and the function sends them through [Sendblue](https://sendblue.com). A second job ends timed blocks whose timer ran out with no window open. If you started from a reminder link, it also moves on to the next block and closes the session, so you can lock your phone.
+
+One-time setup:
+
+1. **Sendblue.** Create an account and text its number once from your phone. It can't text you before that.
+2. **SQL.** Run [`supabase/text-reminders.sql`](supabase/text-reminders.sql) in the SQL editor (after `schema.sql` and `week.sql`; safe to re-run). It replaces the Discord reminder job if you had it. If `create extension` is refused, enable **pg_cron** and **pg_net** under Database → Extensions first.
+3. **Deploy the Edge Function** from the repo root, linked to your project as in step 4 of the Sheet setup above. Make a secret with `openssl rand -hex 32`, then:
+
+   ```bash
+   npx supabase secrets set CADENCE_TEXT_SECRET=<the value from openssl> SENDBLUE_API_KEY_ID=<key id> SENDBLUE_API_SECRET_KEY=<secret key> SENDBLUE_FROM_NUMBER=<your Sendblue number, like +15551234567>
+   ```
+
+   ```bash
+   npx supabase functions deploy cadence-text --no-verify-jwt
+   ```
+
+   Postgres calls it, not a signed-in browser, so the function checks `CADENCE_TEXT_SECRET` instead and does nothing without it.
+4. **Tell Postgres where the function is.** In the SQL editor, with your project ref and the same secret:
+
+   ```sql
+   select vault.create_secret('https://<your-project-ref>.supabase.co/functions/v1/cadence-text', 'cadence_text_url');
+   select vault.create_secret('<the value from openssl>', 'cadence_text_secret');
+   ```
+5. **In Cadence, on your deployed site: Settings → Texts.** Save your phone number, then **Send test message**. Saving also stores the site's address for the links, so do it there and not on `localhost`.
+
+Settings shows whether texts are working, with the last error if they aren't. A failed text is tried three times, a late one is dropped, and no more than 20 go out in a day. *Pause* stops everything until the date you pick, and blocks missed while paused don't count toward a call-out. Function logs are under **Edge Functions → cadence-text → Logs**.
+
 ### Claude connector
 
 Add Cadence to Claude as a custom connector, and Claude can read your categories, to-dos, planned sessions, minutes and notes, and add to them. It is a remote MCP server (the `cadence-mcp` Edge Function). Claude signs in through Supabase Auth's OAuth 2.1 server, which is in beta, and you approve it on Cadence's `/oauth/consent` page. Every tool runs as you, so row-level security limits Claude to your rows, as it does in the app. There are no tools to delete anything, start or end a session, or change settings.
@@ -149,7 +180,7 @@ Speech becomes text in the browser (the Web Speech API), so voice works in Chrom
 
 Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (and `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` if you use Connect Google Calendar, and `ANTHROPIC_API_KEY` for quick capture) as environment variables, and deploy. Then update the Supabase Site URL and redirect URL (step 4) to the deployed origin, and add the deployed `/api/google/callback` to the Google OAuth client's redirect URIs.
 
-**Free-tier caveat:** Supabase pauses free projects after about a week with no activity. While paused, the app can't load data (and the Claude connector and Sheet sync don't run). Resume the project from the Supabase dashboard.
+**Free-tier caveat:** Supabase pauses free projects after about a week with no activity. While paused, the app can't load data (and the Claude connector, Sheet sync and text reminders don't run). Resume the project from the Supabase dashboard.
 
 ## How it works
 
@@ -165,6 +196,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `mac/` | The Mac app (Swift). It shares the account and data, not code. |
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `pnpm test` runs the row logic's tests. |
+| `supabase/text-reminders.sql`, `supabase/functions/cadence-text/`, `supabase/functions/_shared/messenger.ts` | Text reminders: `cadence_reminder_tick()` queues texts, `cadence_session_tick()` ends blocks with no window open, and the Edge Function sends the queue. `messenger.ts` is the only file that knows about Sendblue. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
 | `components/Capture.tsx`, `app/api/capture/route.ts`, `lib/capture.ts` | Quick capture: the box, voice recording and suggestion cards; the route that asks Claude for structured suggestions and checks them; the shared types and date helpers. |
@@ -175,7 +207,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 
 - **Timer** is wall-clock based (`session_blocks.resumed_at` + `spent_seconds`), so it survives tab sleep and reloads. Reopening the app mid-session resumes the current block.
 - **Quick notes** are saved on the block (`quick_notes`) and prefill the hard-stop form. Hard-stop drafts are kept in localStorage until submitted.
-- **Block end** plays a chime and shows a system notification if you allowed notifications (you're asked when you begin a session). Phone push notifications aren't implemented.
+- **Block end** plays a chime and shows a system notification if you allowed notifications (you're asked when you begin a session). On your phone, use text reminders.
 - **Require a note at hard stop** is a setting (Settings → Hard stop), on by default.
 
 ## Mac app

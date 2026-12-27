@@ -4,8 +4,7 @@
 --   day_settings                   — one row per user: day bounds, timezone, iCal feeds
 --   planned_sessions               — timeblocks on the Week page; a session started from one links back via session_id
 --
--- planned_sessions already carries the columns the Discord reminders (docs/day-rail.md) need, so that work
--- only adds columns to day_settings.
+-- planned_sessions already carries the *_sent_at columns the reminder job in text-reminders.sql stamps.
 
 alter table categories add column if not exists weekly_goal_minutes int check (weekly_goal_minutes >= 0);
 
