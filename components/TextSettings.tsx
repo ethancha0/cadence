@@ -5,14 +5,14 @@ import { clockTime, sameDay } from "@/lib/day";
 import { isoDate, parseIsoDate, shortDate } from "@/lib/format";
 import { useStore } from "@/lib/store";
 import { createClient } from "@/lib/supabase/client";
-import { addDays, linkOrigin, parsePhone, type TextRow, type TextSettingsRow, textStatus, type TextStatus } from "@/lib/texts";
+import { addDays, parsePhone, type TextRow, type TextSettingsRow, textStatus, type TextStatus } from "@/lib/texts";
 
 const NOT_SET_UP = "Run supabase/text-reminders.sql in the Supabase SQL editor first (see the README).";
 const COLUMNS =
-  "phone_e164, phone_set_at, app_url, remind_morning, morning_at, remind_start, remind_nudge, remind_callout, remind_recap, texts_paused_until";
+  "phone_e164, phone_set_at, remind_morning, morning_at, remind_start, remind_nudge, remind_callout, remind_recap, texts_paused_until";
 
 const DEFAULTS: TextSettingsRow = {
-  phone_e164: null, phone_set_at: null, app_url: null, remind_morning: true, morning_at: "08:15:00",
+  phone_e164: null, phone_set_at: null, remind_morning: true, morning_at: "08:15:00",
   remind_start: true, remind_nudge: true, remind_callout: true, remind_recap: true, texts_paused_until: null,
 };
 
@@ -94,12 +94,10 @@ export function TextSettings() {
     setProblem(null);
     const sb = createClient();
     const { data: auth } = await sb.auth.getUser();
-    const origin = linkOrigin(window.location.origin);
     const { error } = auth.user
       ? await sb.from("day_settings").upsert({
           user_id: auth.user.id,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          ...(origin ? { app_url: origin } : {}),
           ...patch,
         })
       : { error: { message: "Signed out" } };
@@ -142,7 +140,7 @@ export function TextSettings() {
       <p className="text-muted small">
         {demo
           ? "Texts you when a block starts, when you haven't started it, and when you keep missing one. Needs Supabase and a Sendblue account (see the README)."
-          : "Cadence texts you when a block starts, even with the app closed. Texts name the category, never your tasks."}
+          : "Cadence texts you when a block starts, even with the app closed. Reply GO to start it, a time like 4pm to move it, or SKIP and why. Texts name the category, never your tasks."}
       </p>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-3)" }}>
@@ -188,12 +186,6 @@ export function TextSettings() {
           )}
           {status.state === "waiting" && (
             <span className="text-muted xsmall">Text your Sendblue number once from this phone, then send a test message. It can&apos;t text you before that.</span>
-          )}
-          {saved.phone_e164 && !saved.app_url && (
-            <span className="xsmall" style={{ color: "var(--color-accent-700)" }}>
-              Texts have no links yet, because your phone can&apos;t open {typeof window === "undefined" ? "this address" : window.location.origin}. Open Settings on
-              your deployed site and change any switch here.
-            </span>
           )}
         </div>
 

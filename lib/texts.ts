@@ -5,7 +5,6 @@
 export interface TextSettingsRow {
   phone_e164: string | null;
   phone_set_at: string | null;
-  app_url: string | null;
   remind_morning: boolean;
   morning_at: string; // "HH:MM:SS"
   remind_start: boolean;
@@ -36,16 +35,6 @@ export function parsePhone(raw: string): string | null {
   const digits = s.replace(/\D/g, "");
   const e164 = s.startsWith("+") ? `+${digits}` : digits.length === 10 ? `+1${digits}` : digits.length === 11 && digits[0] === "1" ? `+${digits}` : "";
   return /^\+[1-9]\d{7,14}$/.test(e164) ? e164 : null;
-}
-
-/** The origin to put in links, or null for one a phone can't open. */
-export function linkOrigin(origin: string): string | null {
-  try {
-    const u = new URL(origin);
-    return u.protocol === "https:" && u.hostname !== "localhost" ? u.origin : null;
-  } catch {
-    return null;
-  }
 }
 
 export type TextStatus =

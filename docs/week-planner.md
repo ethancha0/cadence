@@ -47,7 +47,7 @@ Fix anything found there before starting new work.
 
 ## Known gaps (in priority order)
 
-1. **Reminders** are texts now, not Discord: see `supabase/text-reminders.sql` and "Text reminders" in the README. Replies by text, and moving or starting blocks from Claude, aren't built yet.
+1. **Reminders** are texts now, not Discord: see `supabase/text-reminders.sql` and "Text reminders" in the README. Claude can move, start, skip and finish blocks (`supabase/session-actions.sql`). So can a text reply (`lib/when.ts` reads it, `supabase/functions/_shared/replies.ts` acts on it).
 2. **Touch on blocks:** sidebar categories now need a 350 ms still press before they drag on touch, so swipes there scroll. Blocks on the grid still use `touch-action: none`, so a swipe that starts on one moves it instead of scrolling.
 
 Out of scope unless asked: Google OAuth / writing back to Google Calendar, `/day` from `docs/day-rail.md` (the Week page replaced it as the main planner; its page was removed when main was merged in), and the accountability-partner and pledge ideas.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import test from "node:test";
-import { hideNumbers, messengerConfig, send } from "./messenger.ts";
+import { hideNumbers, messengerConfig, send, parseInbound } from "./messenger.ts";
 
 const cfg = { keyId: "id", secretKey: "secret", from: "+15550000001" };
 const TO = "+15550000002";
@@ -50,4 +51,36 @@ test("phone numbers never reach the stored error", async () => {
 
 test("missing secrets are named", () => {
   assert.throws(() => messengerConfig((n) => (n === "SENDBLUE_API_KEY_ID" ? "x" : undefined)), /SENDBLUE_API_SECRET_KEY, SENDBLUE_FROM_NUMBER/);
+});
+
+// Signed the way Sendblue's docs show, with node's crypto rather than the code under test.
+const hook = { content: "GO", is_outbound: false, from_number: "+15550000002", message_handle: "H1", group_id: "" };
+const T = 1_800_000_000;
+const signed = (raw: string, secret = "whsec", t = T) =>
+  new Headers({ "X-Sendblue-Signature": `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${raw}`).digest("hex")}` });
+const read = (raw: string, h: Headers, at = T) => parseInbound(raw, h, "whsec", at * 1000);
+
+test("parseInbound reads a signed text", async () => {
+  const raw = JSON.stringify(hook);
+  assert.deepEqual(await read(raw, signed(raw)), { from: "+15550000002", text: "GO", handle: "H1" });
+  assert.deepEqual(await read(raw, signed(raw), T + 299), { from: "+15550000002", text: "GO", handle: "H1" });
+});
+
+test("parseInbound refuses a bad, old or missing signature", async () => {
+  const raw = JSON.stringify(hook);
+  assert.equal(await read(raw, new Headers()), "unsigned");
+  assert.equal(await read(raw, new Headers({ "X-Sendblue-Signature": "t=,v1=" })), "unsigned");
+  assert.equal(await read(raw, signed(raw, "other")), "unsigned");
+  assert.equal(await read(raw.replace("GO", "DROP"), signed(raw)), "unsigned", "the body was changed");
+  assert.equal(await read(raw, signed(raw), T + 301), "unsigned", "a replay");
+  const fresh = signed(raw).get("X-Sendblue-Signature")!.replace(`t=${T}`, `t=${T + 600}`);
+  assert.equal(await read(raw, new Headers({ "X-Sendblue-Signature": fresh }), T + 600), "unsigned", "a replay with a new time");
+});
+
+test("parseInbound skips what isn't a text to us", async () => {
+  for (const other of [{ ...hook, is_outbound: true }, { ...hook, group_id: "g1" }, { ...hook, message_handle: "" }, null]) {
+    const raw = JSON.stringify(other);
+    assert.equal(await read(raw, signed(raw)), null);
+  }
+  assert.equal(await read("not json", signed("not json")), null);
 });

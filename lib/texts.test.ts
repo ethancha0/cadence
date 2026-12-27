@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addDays, linkOrigin, parsePhone, type TextRow, textStatus } from "./texts.ts";
+import { addDays, parsePhone, type TextRow, textStatus } from "./texts.ts";
 
 test("parsePhone reads US numbers and international ones", () => {
   for (const s of ["(555) 000-0002", "555.000.0002", "1 555 000 0002", "+1 555 000 0002"]) assert.equal(parsePhone(s), "+15550000002", s);
@@ -9,13 +9,6 @@ test("parsePhone reads US numbers and international ones", () => {
 
 test("parsePhone refuses what it can't be sure of", () => {
   for (const s of ["", "555 0002", "44 20 7946 0000", "+0 555 000 0002", "555-000-0002 ext 4", "call me", "+1234567890123456"]) assert.equal(parsePhone(s), null, s);
-});
-
-test("links need an address a phone can open", () => {
-  assert.equal(linkOrigin("https://cadence.example"), "https://cadence.example");
-  assert.equal(linkOrigin("http://localhost:3000"), null);
-  assert.equal(linkOrigin("http://192.168.1.4:3000"), null);
-  assert.equal(linkOrigin("null"), null);
 });
 
 const settings = { phone_e164: "+15550000002", phone_set_at: "2026-12-27T10:00:00Z", texts_paused_until: null };

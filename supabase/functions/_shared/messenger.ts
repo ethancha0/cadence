@@ -1,5 +1,6 @@
-// The text message provider, behind send(). Moving to Twilio means changing this file and its secrets.
+// The text message provider, behind send() and parseInbound(). Moving to Twilio means changing this file and its secrets.
 // Pure apart from fetch, so `node --test` can run it.
+import { sameSecret } from "./server.ts";
 
 export interface MessengerConfig {
   keyId: string;
@@ -59,4 +60,36 @@ export async function send(cfg: MessengerConfig, to: string, content: string, ht
   if (res.status === 401) return { ok: false, permanent: true, error: `Sendblue didn't accept the API keys. Check SENDBLUE_API_KEY_ID and SENDBLUE_API_SECRET_KEY. (${why})` };
   const permanent = reply.status === "DECLINED" || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
   return { ok: false, permanent, error: `Sendblue ${res.ok ? "error" : res.status}: ${why}` };
+}
+
+export interface InboundText {
+  from: string;
+  text: string;
+  /** The provider's id for it, the same each time it delivers the same text. */
+  handle: string;
+}
+
+const TOLERANCE_S = 300;
+
+/**
+ * Reads a receive webhook: "unsigned" unless `X-Sendblue-Signature` (t=<unix seconds>,v1=<hex>) is a fresh HMAC of the raw
+ * body, null for something that isn't a text from one person to us. https://docs.sendblue.com/getting-started/webhooks
+ */
+export async function parseInbound(raw: string, headers: Headers, secret: string, now = Date.now()): Promise<InboundText | "unsigned" | null> {
+  const parts = Object.fromEntries((headers.get("x-sendblue-signature") ?? "").split(",").map((p) => p.split("=").map((x) => x.trim())));
+  if (!/^\d{1,12}$/.test(parts.t ?? "") || !/^[0-9a-f]{64}$/i.test(parts.v1 ?? "")) return "unsigned";
+  if (Math.abs(now / 1000 - Number(parts.t)) > TOLERANCE_S) return "unsigned";
+  const utf8 = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", utf8.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${parts.t}.${raw}`)));
+  if (!sameSecret(Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join(""), parts.v1.toLowerCase())) return "unsigned";
+
+  let m: { is_outbound?: boolean; group_id?: string | null; from_number?: string; content?: string | null; message_handle?: string };
+  try {
+    m = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!m || m.is_outbound || m.group_id || !m.from_number || !m.message_handle) return null;
+  return { from: m.from_number, text: m.content ?? "", handle: m.message_handle };
 }

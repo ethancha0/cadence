@@ -1,7 +1,7 @@
 // node --test supabase/functions/_shared/   (Node 22.18+ runs TypeScript directly)
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accessToken, createEvent, eventBody, GCalError } from "./gcal.ts";
+import { accessToken, createEvent, eventBody, GCalError, updateEvent } from "./gcal.ts";
 
 const creds = { clientId: "client", clientSecret: "secret" };
 const soon = () => new Date(Date.now() + 30 * 60_000).toISOString();
@@ -10,12 +10,15 @@ const conn = (over = {}) => ({ user_id: "u1", refresh_token: "refresh", access_t
 /** A stand-in for the user's supabase client: one google_connections row (or none), and a log of updates. */
 function fakeDb(row: ReturnType<typeof conn> | null, error: { code?: string; message: string } | null = null) {
   const updates: Record<string, unknown>[] = [];
+  const asked: string[] = []; // user ids the row was looked up by
+  const query = { maybeSingle: async () => ({ data: row, error }), eq: (c: string, v: string) => (asked.push(`${c}=${v}`), query) };
   return {
     updates,
+    asked,
     from(table: string) {
       assert.equal(table, "google_connections");
       return {
-        select: () => ({ maybeSingle: async () => ({ data: row, error }) }),
+        select: () => query,
         update: (u: Record<string, unknown>) => ({ eq: async (c: string, v: string) => (updates.push({ ...u, [c]: v }), { error: null }) }),
       };
     },
@@ -104,4 +107,30 @@ test("Google's refusals become messages the user can act on", async () => {
   const db = fakeDb(conn({ access_expires: null }));
   await assert.rejects(createEvent(db, creds, event, fakeFetch(json({ error: "invalid_grant" }, 400)).f), (e: GCalError) => e.code === "revoked");
   await assert.rejects(createEvent(db, creds, event, fakeFetch(json({ error: "invalid_client" }, 401)).f), (e: GCalError) => e.code === "not-configured");
+});
+
+test("updateEvent moves the event and leaves the rest of it alone", async () => {
+  const db = fakeDb(conn());
+  const { f, calls } = fakeFetch(json({ id: "ev 1", htmlLink: "https://calendar.google.com/x", status: "confirmed" }));
+  const r = await updateEvent(db, creds, "ev 1", { start: event.start, end: event.end, timeZone: event.timeZone }, f);
+  assert.deepEqual(r, { id: "ev 1", link: "https://calendar.google.com/x" });
+  assert.equal(calls[0].init.method, "PATCH");
+  assert.match(calls[0].url, /\/calendars\/primary\/events\/ev%201\?/);
+  const { start, end } = eventBody(event);
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { start, end });
+  assert.deepEqual(db.asked, [], "a signed-in client relies on row-level security");
+});
+
+test("a service-role caller asks for one user's grant", async () => {
+  const db = fakeDb(conn());
+  await updateEvent(db, creds, "ev1", event, fakeFetch(json({ id: "ev1" })).f, "u1");
+  await createEvent(db, creds, event, fakeFetch(json({ id: "ev2" })).f, "u1");
+  assert.deepEqual(db.asked, ["user_id=u1", "user_id=u1"]);
+});
+
+test("updateEvent says when the event is gone, or Google refuses", async () => {
+  for (const res of [new Response("", { status: 404 }), new Response("", { status: 410 }), json({ id: "ev1", status: "cancelled" })]) {
+    await assert.rejects(updateEvent(fakeDb(conn()), creds, "ev1", event, fakeFetch(res).f), (e: GCalError) => e.code === "gone");
+  }
+  await assert.rejects(updateEvent(fakeDb(conn()), creds, "ev1", event, fakeFetch(new Response("", { status: 401 })).f), (e: GCalError) => e.code === "revoked");
 });
