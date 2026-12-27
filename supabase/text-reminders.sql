@@ -3,11 +3,15 @@
 -- Two jobs run every minute, because nothing in the browser runs while Cadence is closed:
 --
 --   cadence_reminder_tick()  marks blocks started or missed, and queues texts: morning, start, nudge, call-out, recap
---   cadence_session_tick()   ends a timed block whose timer ran out with no window open to end it
+--   cadence_session_tick()   ends a timed block whose timer ran out with no window open to end it, and texts the total
 --
 -- The flow: the tick adds a row to text_messages and pings the cadence-text Edge Function through pg_net. The
 -- function claims what's due with cadence_text_next(), sends it, and reports back with cadence_text_done(). The next
 -- tick pings again for anything still waiting, so a failed send is retried up to three times.
+--
+-- Replies come in through the same function, at /inbound. It saves each with cadence_text_receive(), acts on it with the
+-- functions in session-actions.sql, and queues the answer with cadence_text_reply(). The texts below ask for those
+-- replies, so deploy the function and point Sendblue's receive webhook at it before running this.
 --
 -- This replaces the Discord reminders day-rail.sql used to have. See "Text reminders" in the README for the Edge
 -- Function, the Sendblue account and the Vault secrets.
@@ -25,7 +29,7 @@ alter table day_settings
   add column if not exists phone_e164 text unique check (phone_e164 ~ '^\+[1-9][0-9]{7,14}$'),
   add column if not exists phone_set_at timestamptz,           -- when the number last changed; Settings ignores older texts
   -- The reminder job reads these; week.sql alone doesn't create them.
-  add column if not exists app_url text,                       -- origin for links, written from the browser
+  add column if not exists app_url text,                       -- unused since texts take replies instead of links
   add column if not exists remind_start boolean not null default true,
   add column if not exists remind_nudge boolean not null default true,
   add column if not exists remind_recap boolean not null default true,
@@ -51,7 +55,7 @@ create table if not exists text_messages (
   status          text not null default 'queued'
                   check (status in ('queued', 'sending', 'sent', 'failed', 'received', 'processed')),
   attempts        int not null default 0,
-  next_try_at     timestamptz not null default now(),  -- queued: when to try; sending: when to give up on that try
+  next_try_at     timestamptz not null default now(),  -- queued: when to try; sending or received: when to give up on that try
   send_before     timestamptz,        -- a late reminder is dropped, not sent
   sent_at         timestamptz,
   error           text,
@@ -119,12 +123,6 @@ language sql immutable set search_path = public as $$
   end
 $$;
 
--- A full link into the app, or null until the browser has saved app_url.
-create or replace function cadence_link(s day_settings, path text) returns text
-language sql stable set search_path = public as $$
-  select nullif(rtrim(s.app_url, '/'), '') || path
-$$;
-
 -- Texts name the category and nothing else you typed: they pass through a shared number.
 create or replace function cadence_block_name(p planned_sessions) returns text
 language sql stable set search_path = public as $$
@@ -155,37 +153,51 @@ $$;
 
 create or replace function cadence_msg_text_start(p planned_sessions, s day_settings) returns text
 language sql stable set search_path = public as $$
-  select cadence_block_name(p) || ' now, until ' || cadence_clock(p.ends_at, s.timezone, true) || '.'
-    || coalesce(E'\nStart: ' || cadence_link(s, '/session/start?planned=' || p.id), ' Open Cadence to start it.')
+  select cadence_block_name(p) || ' now, until ' || cadence_clock(p.ends_at, s.timezone, true) || '. Reply GO, a new time like 4pm, or SKIP.'
 $$;
 
--- /session/start refuses a block with less than 15 minutes left, so a short block's nudge only offers the skip.
+-- A block with less than 15 minutes left can't be started, so a short block's nudge doesn't offer GO.
 create or replace function cadence_msg_text_nudge(p planned_sessions, s day_settings) returns text
 language sql stable set search_path = public as $$
   select cadence_block_name(p) || case
     when p.ends_at < now() + interval '15 minutes' then
-      ' hasn''t started, and there isn''t enough time left to start it.'
-        || coalesce(E'\nSay why: ' || cadence_link(s, '/session/skip?planned=' || p.id), ' Open Cadence to say why.')
-    else
-      ' hasn''t started.'
-        || coalesce(E'\nStart: ' || cadence_link(s, '/session/start?planned=' || p.id)
-                 || E'\nSkip: ' || cadence_link(s, '/session/skip?planned=' || p.id), ' Open Cadence to start or skip it.')
+      ' hasn''t started, and there isn''t enough time left to start it. Reply with a new time, or SKIP and why.'
+    else ' hasn''t started. GO, a new time, or SKIP?'
   end
 $$;
 
 create or replace function cadence_msg_text_callout(p planned_sessions, s day_settings, misses int) returns text
 language sql stable set search_path = public as $$
   select 'That''s ' || misses || ' ' || cadence_block_name(p) || ' blocks in a row you planned and didn''t start. '
-    || 'Fix the plan: make it shorter, move it, or drop it this week.'
-    || coalesce(E'\n' || cadence_link(s, '/week'), '')
+    || 'Fix the plan: SHORTER, a new time, or DROP it this week.'
 $$;
 
 create or replace function cadence_msg_text_morning(s day_settings) returns text
 language sql stable set search_path = public as $$
-  select 'Nothing planned today. Pick one thing and give it a time.' || coalesce(E'\n' || cadence_link(s, '/week'), '')
+  select 'Nothing planned today. Reply SAME to copy your last planned day, or send something like bass 8:30, leetcode 2.'
 $$;
 
--- "Today: 2 of 3 done, 1h 30m. LeetCode was missed." A category already called out today isn't brought up again.
+create or replace function cadence_minutes_logged(p_session uuid) returns int
+language sql stable set search_path = public as $$
+  select round(coalesce(sum(spent_seconds), 0) / 60.0)::int from session_blocks where session_id = p_session
+$$;
+
+-- "Bass", or null for a session that covered several categories.
+create or replace function cadence_session_name(p_session uuid) returns text
+language sql stable set search_path = public as $$
+  select case when count(distinct b.category_id) = 1 then left(min(c.name), 40) end
+  from session_blocks b join categories c on c.id = b.category_id
+  where b.session_id = p_session and b.started_at is not null
+$$;
+
+create or replace function cadence_msg_text_end(p_session uuid) returns text
+language sql stable set search_path = public as $$
+  select coalesce('Time on ' || cadence_session_name(p_session), 'Time') || ': ' || cadence_minutes_logged(p_session)
+    || ' min logged. If it was less, reply with the minutes.'
+$$;
+
+-- "Today: 2 of 3 done, 1h 30m. LeetCode was missed. ..." A category already called out today isn't brought up again.
+-- Minutes nobody answered the end text about still count, and are listed as not confirmed.
 create or replace function cadence_msg_text_recap(s day_settings) returns text
 language sql stable set search_path = public as $$
   with today as (
@@ -204,13 +216,21 @@ language sql stable set search_path = public as $$
     select array_agg(distinct name order by name) as names from today t
     where status = 'missed'
       and not exists (select 1 from today c where c.callout_sent_at is not null and c.category_id is not distinct from t.category_id)
+  ), unconfirmed as (
+    select string_agg(coalesce(cadence_session_name(e.id), 'One session') || ' ' || cadence_minutes_logged(e.id) || ' min', ', ' order by e.ended_at) as list
+    from sessions e
+    where e.id in (select session_id from today) and e.ended_at is not null and cadence_minutes_logged(e.id) > 0
+      and exists (select 1 from text_messages m where m.session_id = e.id and m.kind = 'end' and m.status = 'sent')
+      and not exists (select 1 from text_messages m where m.session_id = e.id and m.direction = 'in')
   )
   select 'Today: ' || done || ' of ' || planned || ' done' || case when minutes > 0 then ', ' || cadence_len(minutes) else '' end || '.'
     || case when names is null then ''
        else ' ' || case when cardinality(names) = 1 then names[1] || ' was missed.'
                         else array_to_string(names[:cardinality(names) - 1], ', ') || ' and ' || names[cardinality(names)] || ' were missed.' end
-         || coalesce(E'\nPlan another time: ' || cadence_link(s, '/week'), '') end
-  from totals, missed
+         || case when cardinality(names) = 1 then ' Reply with a time for tomorrow, or SKIP and why.'
+                 else ' Reply like ' || lower(names[1]) || ' 4pm, or skip ' || lower(names[1]) || ' and why.' end end
+    || case when list is null then '' else ' Not confirmed: ' || list || '. If it was less, reply like bass 20 min.' end
+  from totals, missed, unconfirmed
 $$;
 
 -- ---------- the queue ----------
@@ -235,21 +255,24 @@ begin
   return true;
 end $$;
 
--- Queue one text. Past 20 in a local day it's recorded as failed instead, so a bug can't flood the phone.
-create or replace function cadence_text_queue(uid uuid, what text, msg text, planned uuid default null, before timestamptz default null)
+-- Queue one text. Past 20 reminders in a local day it's recorded as failed instead, so a bug can't flood the phone.
+-- Answers to replies have their own limit of 60, so a chatty day doesn't use up the reminders.
+drop function if exists cadence_text_queue(uuid, text, text, uuid, timestamptz); -- before it took a session
+create or replace function cadence_text_queue(uid uuid, what text, msg text, planned uuid default null, before timestamptz default null, session uuid default null)
 returns uuid
 language plpgsql security definer set search_path = public as $$
-declare z text; full_today boolean; made uuid;
+declare z text; answer boolean := what in ('reply', 'ask_reason'); cap int := case when what in ('reply', 'ask_reason') then 60 else 20 end;
+  full_today boolean; made uuid;
 begin
   perform pg_advisory_xact_lock(hashtext('cadence_text:' || uid));
   select cadence_tz(timezone) into z from day_settings where user_id = uid;
-  select count(*) >= 20 into full_today from text_messages
-  where user_id = uid and direction = 'out' and (attempts > 0 or status in ('queued', 'sending'))
+  select count(*) >= cap into full_today from text_messages
+  where user_id = uid and direction = 'out' and (kind in ('reply', 'ask_reason')) = answer and (attempts > 0 or status in ('queued', 'sending'))
     and created_at >= date_trunc('day', now() at time zone z) at time zone z;
-  insert into text_messages (user_id, direction, kind, body, planned_id, send_before, status, error)
-  values (uid, 'out', what, msg, planned, before,
+  insert into text_messages (user_id, direction, kind, body, planned_id, session_id, send_before, status, error)
+  values (uid, 'out', what, msg, planned, session, before,
           case when full_today then 'failed' else 'queued' end,
-          case when full_today then 'Not sent: today''s limit of 20 texts is used up.' end)
+          case when full_today then 'Not sent: today''s limit of ' || cap || ' texts is used up.' end)
   returning id into made;
   return made;
 end $$;
@@ -263,7 +286,7 @@ begin
   where m.direction = 'out' and (m.status = 'queued' or (m.status = 'sending' and m.next_try_at <= now()))
     and (
       not exists (select 1 from day_settings s where s.user_id = m.user_id and s.phone_e164 is not null
-                    and (m.kind = 'test' or not cadence_texts_paused(s)))
+                    and (m.kind in ('test', 'reply', 'ask_reason') or not cadence_texts_paused(s)))
       or (m.kind in ('start', 'nudge') and not exists (
             select 1 from planned_sessions p where p.id = m.planned_id and p.status = 'planned' and p.starts_at <= now()))
     );
@@ -329,6 +352,55 @@ begin
   end if;
   return made;
 end $$;
+
+-- ---------- replies ----------
+
+-- Save a reply before acting on it. No row: nobody here has that number. `state` is 'new' (act on it), 'done' (Sendblue
+-- sent it again, and the first copy was handled) or 'busy' (the first copy is being handled right now). A copy whose
+-- handler died is handed out again after a minute.
+create or replace function cadence_text_receive(p_number text, p_handle text, p_body text)
+returns table (id uuid, user_id uuid, received_at timestamptz, state text)
+language plpgsql volatile security definer set search_path = public as $$
+#variable_conflict use_column
+declare uid uuid; m text_messages;
+begin
+  select s.user_id into uid from day_settings s where s.phone_e164 = p_number;
+  if uid is null or coalesce(p_handle, '') = '' then return; end if;
+  insert into text_messages (user_id, direction, kind, body, provider_handle, status, attempts, next_try_at)
+  values (uid, 'in', 'command', left(p_body, 1000), p_handle, 'received', 1, now() + interval '1 minute')
+  on conflict (provider_handle) do nothing returning * into m;
+  if m.id is not null then return query select m.id, uid, m.created_at, 'new'; return; end if;
+
+  select * into m from text_messages t where t.provider_handle = p_handle and t.user_id = uid and t.direction = 'in' for update;
+  if m.id is null then return; end if;
+  if m.status = 'received' and m.next_try_at <= now() then
+    update text_messages t set attempts = t.attempts + 1, next_try_at = now() + interval '1 minute' where t.id = m.id;
+    return query select m.id, uid, m.created_at, 'new';
+  else
+    return query select m.id, uid, m.created_at, case when m.status = 'received' then 'busy' else 'done' end;
+  end if;
+end $$;
+
+-- Mark a reply handled and queue the answer, together. A null body answers nothing.
+create or replace function cadence_text_reply(p_msg uuid, p_body text, p_kind text default 'reply', p_planned uuid default null, p_session uuid default null)
+returns void
+language plpgsql volatile security definer set search_path = public as $$
+declare m text_messages;
+begin
+  update text_messages set status = 'processed', planned_id = p_planned, session_id = p_session
+  where id = p_msg and direction = 'in' and status = 'received' returning * into m;
+  if not found or p_body is null then return; end if;
+  perform cadence_text_queue(m.user_id, p_kind, p_body, p_planned, now() + interval '10 minutes', p_session);
+  perform cadence_text_kick();
+end $$;
+
+-- "Time on Bass: 60 min logged." Skipped if the session ended over an hour ago, e.g. after the job was down.
+create or replace function cadence_text_end(p_session uuid) returns void
+language sql volatile security definer set search_path = public as $$
+  select cadence_text_queue(e.user_id, 'end', cadence_msg_text_end(e.id), null, e.ended_at + interval '1 hour', e.id)
+  from sessions e join day_settings s on s.user_id = e.user_id
+  where e.id = p_session and e.ended_at > now() - interval '1 hour' and s.phone_e164 is not null and not cadence_texts_paused(s)
+$$;
 
 -- ---------- the reminder job ----------
 
@@ -428,7 +500,16 @@ begin
         select 1 from planned_sessions p
         where p.user_id = s.user_id
           and (p.starts_at at time zone cadence_tz(s.timezone))::date = (now() at time zone cadence_tz(s.timezone))::date)
-    returning cadence_text_queue(s.user_id, 'recap', cadence_msg_text_recap(s), null, now() + interval '1 hour')
+    returning cadence_text_queue(s.user_id, 'recap', cadence_msg_text_recap(s),
+      -- What a bare "4pm" or "skip" in reply is about: the last miss it names.
+      (select p.id from planned_sessions p
+       where p.user_id = s.user_id and p.status = 'missed'
+         and (p.starts_at at time zone cadence_tz(s.timezone))::date = (now() at time zone cadence_tz(s.timezone))::date
+         and not exists (select 1 from planned_sessions c where c.user_id = p.user_id and c.callout_sent_at is not null
+                           and c.category_id is not distinct from p.category_id
+                           and (c.starts_at at time zone cadence_tz(s.timezone))::date = (now() at time zone cadence_tz(s.timezone))::date)
+       order by p.starts_at desc limit 1),
+      now() + interval '1 hour')
   ) select count(*) into n from sent;
 
   -- 7. Send: what was just queued, and what an earlier run left waiting.
@@ -442,8 +523,8 @@ end $$;
 
 -- Ends a timed block 90 seconds after its timer ran out, stamped at the moment it did. The delay lets an open window
 -- end it first and play its chime. A session started in the app then waits for its note, as always. One started from
--- a reminder or by Claude goes straight on to its next timed block, or closes after the last; the loop catches up
--- on several blocks if the job was down.
+-- a reminder or by Claude goes straight on to its next timed block, or closes after the last and texts the total; the
+-- loop catches up on several blocks if the job was down.
 create or replace function cadence_session_tick() returns void
 language plpgsql security definer set search_path = public as $$
 declare s sessions; b session_blocks; zero timestamptz; next_id uuid;
@@ -459,6 +540,7 @@ begin
         -- An open window ended it and is waiting for a note. After 10 minutes, nobody's there.
         if s.source <> 'app' and b.ended_at <= now() - interval '10 minutes' then
           update sessions set ended_at = b.ended_at where id = s.id;
+          perform cadence_text_end(s.id);
         end if;
         exit;
       end if;
@@ -472,11 +554,15 @@ begin
       select id into next_id from session_blocks where session_id = s.id and position > b.position order by position limit 1;
       if not found then
         update sessions set ended_at = zero where id = s.id;
+        perform cadence_text_end(s.id);
         exit;
       end if;
       update session_blocks set started_at = zero, resumed_at = zero where id = next_id;
     end loop;
   end loop;
+  if exists (select 1 from text_messages where kind = 'end' and status = 'queued' and attempts = 0) then
+    perform cadence_text_kick();
+  end if;
 end $$;
 
 -- ---------- the Discord reminders this replaces ----------
@@ -488,6 +574,7 @@ drop function if exists cadence_msg_nudge(planned_sessions, day_settings);
 drop function if exists cadence_msg_recap(day_settings);
 drop function if exists cadence_post(text, text, text);
 drop function if exists cadence_md(text);
+drop function if exists cadence_link(day_settings, text); -- texts had links before they took replies
 
 -- ---------- who can call what ----------
 
@@ -495,12 +582,17 @@ drop function if exists cadence_md(text);
 revoke execute on function cadence_reminder_tick() from public, anon, authenticated;
 revoke execute on function cadence_session_tick() from public, anon, authenticated;
 revoke execute on function cadence_text_kick() from public, anon, authenticated;
-revoke execute on function cadence_text_queue(uuid, text, text, uuid, timestamptz) from public, anon, authenticated;
+revoke execute on function cadence_text_queue(uuid, text, text, uuid, timestamptz, uuid) from public, anon, authenticated;
 revoke execute on function cadence_text_sweep() from public, anon, authenticated;
 revoke execute on function cadence_text_next(int) from public, anon, authenticated;
 revoke execute on function cadence_text_done(uuid, int, text, text, boolean) from public, anon, authenticated;
 revoke execute on function cadence_miss_streak(uuid, uuid) from public, anon, authenticated;
-revoke execute on function cadence_link(day_settings, text) from public, anon, authenticated;
+revoke execute on function cadence_text_receive(text, text, text) from public, anon, authenticated;
+revoke execute on function cadence_text_reply(uuid, text, text, uuid, uuid) from public, anon, authenticated;
+revoke execute on function cadence_text_end(uuid) from public, anon, authenticated;
+revoke execute on function cadence_minutes_logged(uuid) from public, anon, authenticated;
+revoke execute on function cadence_session_name(uuid) from public, anon, authenticated;
+revoke execute on function cadence_msg_text_end(uuid) from public, anon, authenticated;
 revoke execute on function cadence_block_name(planned_sessions) from public, anon, authenticated;
 revoke execute on function cadence_texts_paused(day_settings) from public, anon, authenticated;
 revoke execute on function cadence_msg_text_start(planned_sessions, day_settings) from public, anon, authenticated;
@@ -510,6 +602,9 @@ revoke execute on function cadence_msg_text_morning(day_settings) from public, a
 revoke execute on function cadence_msg_text_recap(day_settings) from public, anon, authenticated;
 grant execute on function cadence_text_next(int) to service_role;
 grant execute on function cadence_text_done(uuid, int, text, text, boolean) to service_role;
+grant execute on function cadence_text_receive(text, text, text) to service_role;
+grant execute on function cadence_text_reply(uuid, text, text, uuid, uuid) to service_role;
+grant execute on function cadence_text_end(uuid) to service_role;
 revoke execute on function cadence_text_test() from public, anon;
 grant execute on function cadence_text_test() to authenticated;
 

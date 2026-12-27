@@ -1,0 +1,282 @@
+// Acts on a text reply and says what happened. lib/when.ts reads the words; the functions in supabase/session-actions.sql
+// check the rules and write. Runs with the service role, which bypasses row-level security, so every query here filters
+// by the user the phone number belongs to. No npm: imports, so `node --test` can load it.
+//
+// Replies name categories only, never a task or label: they pass through a shared number. Plain characters, for SMS.
+import type { PlannedSession } from "../../../lib/types.ts";
+import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayRange, SKIP_REASONS } from "../../../lib/when.ts";
+import { type Creds, GCalError, updateEvent } from "./gcal.ts";
+import { loadPlanning, startBlocks } from "./plan.ts";
+
+// The supabase-js client, typed loosely so this file needs no npm: import.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Db = { from(table: string): any; rpc(fn: string, args: Record<string, unknown>): any };
+
+export interface Incoming {
+  user_id: string;
+  body: string;
+  received_at: string;
+}
+
+export interface Answer {
+  /** null: nothing to say back, e.g. to a reaction. */
+  body: string | null;
+  kind?: "reply" | "ask_reason";
+  /** What the answer is about, so the next reply can be about it too. */
+  planned?: string | null;
+  session?: string | null;
+}
+
+interface Block {
+  id: string;
+  category: string | null;
+  status: PlannedSession["status"];
+  starts_at: string;
+  ends_at: string;
+  google_event_id: string | null;
+}
+
+const HELP = "Reply GO, a time like 4pm or +30, SKIP and why, DONE, TODAY, SAME, a plan like bass 8:30, or PAUSE.";
+const CONTEXT_MS = 12 * 36e5; // a reply is about a text from the past 12 hours
+
+/** A refusal the user should read, as opposed to something breaking. */
+class Refusal extends Error {}
+
+/** Unwraps a query. The functions in session-actions.sql refuse with `raise exception`, whose text is for the user. */
+async function must<T>(q: PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>): Promise<T> {
+  const { data, error } = await q;
+  if (error?.code === "P0001") throw new Refusal(error.message);
+  if (error) throw new Error(error.message);
+  return data as T;
+}
+
+export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch = fetch): Promise<Answer> {
+  const uid = m.user_id;
+  const now = new Date(m.received_at);
+  const own = (table: string, cols: string) => db.from(table).select(cols).eq("user_id", uid);
+
+  const [settings, categories, texts] = await Promise.all([
+    must<{ timezone: string; day_start: string; wind_down: string }[]>(own("day_settings", "timezone, day_start, wind_down")),
+    must<Named[]>(own("categories", "id, name").eq("archived", false).order("position", { ascending: true })),
+    must<{ kind: string; planned_id: string | null; session_id: string | null }[]>(
+      own("text_messages", "kind, planned_id, session_id").eq("direction", "out").in("status", ["sending", "sent"])
+        .gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString()).order("created_at", { ascending: false }).limit(30),
+    ),
+  ]);
+  const hours: Hours = { timezone: settings[0].timezone, dayStart: settings[0].day_start, windDown: settings[0].wind_down };
+  const tz = hours.timezone;
+
+  const asked = texts[0]?.kind === "ask_reason" ? "reason" : texts[0]?.session_id ? "minutes" : undefined;
+  const cmd = parseReply(m.body, { now, hours, categories, asked });
+  const nameOf = (b: Pick<Block, "category">) => b.category ?? "Session";
+  const range = (b: Pick<Block, "starts_at" | "ends_at">) => sayRange(tz, new Date(b.starts_at), new Date(b.ends_at), now);
+  const known = () => (categories.length ? ` Yours: ${categories.map((c) => c.name).join(", ")}.` : "");
+  const overlapNote = (o: Block[]) => (o.length ? ` Overlaps ${o.map((b) => `${nameOf(b)} at ${sayClock(tz, new Date(b.starts_at))}`).join(" and ")}.` : "");
+
+  // ---------- which block ----------
+
+  const COLS = "id, category_id, status, starts_at, ends_at, plan, google_event_id";
+  type Row = PlannedSession & { google_event_id: string | null };
+  const lastTexted = async (): Promise<Row | undefined> => {
+    const id = texts.find((t) => t.planned_id)?.planned_id;
+    return id ? (await must<Row[]>(own("planned_sessions", COLS).eq("id", id)))[0] : undefined;
+  };
+  /**
+   * The block a reply is about: the last one texted about, or for a named category its running or next block, else its
+   * last one missed or skipped today. `open` only takes one that's still planned.
+   */
+  const findBlock = async (category: Named | undefined, open: boolean): Promise<Row | undefined> => {
+    const last = await lastTexted();
+    if (!category && last && (!open || last.status === "planned")) return last;
+    const fits = (b: Row) => b.status === "planned" || (!open && (b.status === "missed" || b.status === "skipped"));
+    if (category && last?.category_id === category.id && fits(last)) return last;
+    const near = (await must<Row[]>(
+      own("planned_sessions", COLS).gt("ends_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 7).toISOString())
+        .order("starts_at", { ascending: true }),
+    )).filter((b) => (!category || b.category_id === category.id) && fits(b));
+    const ahead = near.find((b) => b.status === "planned" && Date.parse(b.ends_at) > now.getTime());
+    // With nothing named, only the block that's on now can be meant. Else the last one, for the refusal that says why not.
+    if (!category) return ahead && Date.parse(ahead.starts_at) <= now.getTime() ? ahead : last;
+    return ahead ?? near.filter((b) => Date.parse(b.starts_at) <= now.getTime()).at(-1);
+  };
+  const none = (category: Named | undefined, example: string): Answer => ({
+    body: category ? `There's no ${category.name} block to change. Reply like ${category.name.toLowerCase()} 4pm to plan one.` : `Which block? Reply like ${example}, or TODAY to see your blocks.`,
+  });
+
+  // ---------- actions ----------
+
+  /** Moves the Google events Cadence made, too. The blocks stay moved whatever Google says. */
+  const syncGoogle = async (blocks: Block[]): Promise<string> => {
+    const results = await Promise.allSettled(
+      blocks.filter((b) => b.google_event_id).map((b) => updateEvent(db, creds, b.google_event_id!, { start: b.starts_at, end: b.ends_at, timeZone: tz }, f, uid)),
+    );
+    const failed = results.filter((r) => r.status === "rejected");
+    for (const r of failed) if (!(r.reason instanceof GCalError)) console.error("Google Calendar write failed", r.reason);
+    return failed.length ? " Google Calendar wasn't updated." : "";
+  };
+
+  const move = async (b: Pick<Row, "id">, at: Date): Promise<Answer> => {
+    const r = await must<{ block: Block; new_block: boolean; overlaps: Block[] }>(
+      db.rpc("cadence_move_session_as", { uid, p_id: b.id, p_starts: at.toISOString(), p_ends: null }),
+    );
+    const google = await syncGoogle([r.block]);
+    return { body: `${r.new_block ? "Planned" : "Moved"} ${nameOf(r.block)} ${r.new_block ? "for" : "to"} ${range(r.block)}.${overlapNote(r.overlaps)}${google}`, planned: r.block.id };
+  };
+
+  const minutesOf = (n: number) => `${n} min logged`;
+
+  const run = async (c: Command): Promise<Answer> => {
+    switch (c.do) {
+      case "ignore":
+        return { body: null };
+      case "help":
+        return { body: HELP };
+
+      case "go": {
+        const b = await findBlock(c.category, true);
+        if (!b) return none(c.category, "go bass");
+        const { open, ctx } = await loadPlanning(db, uid);
+        const r = await must<{ block: Block; ends_at: string }>(
+          db.rpc("cadence_start_session_as", { uid, p_id: b.id, p_blocks: startBlocks(b, open, ctx), p_source: "text" }),
+        );
+        return { body: `Started ${nameOf(r.block)}, until ${sayClock(tz, new Date(r.ends_at))}. Reply DONE if you finish early.`, planned: r.block.id };
+      }
+
+      case "move": {
+        if (c.at === "past") return { body: "That time has already passed today. Reply with a later one, or like tomorrow 9am." };
+        const b = await findBlock(undefined, false);
+        return b ? move(b, c.at) : none(undefined, "bass 4pm");
+      }
+
+      case "later": {
+        const b = await findBlock(undefined, false);
+        if (!b) return none(undefined, "bass 4pm");
+        // From its start, or from now if that has passed, to the nearest 5 minutes.
+        const from = Math.max(now.getTime(), Date.parse(b.starts_at));
+        return move(b, new Date(Math.round((from + c.minutes * 6e4) / 3e5) * 3e5));
+      }
+
+      case "skip": {
+        let { category, reason } = c;
+        let b = await findBlock(category, false);
+        if (!b && category && c.rest) {
+          // "skip work ran late", with no Work block: it was a reason all along.
+          b = await findBlock(undefined, false);
+          if (b) [category, reason] = [undefined, c.rest];
+        }
+        if (!b) return none(category, "skip bass");
+        const name = categories.find((x) => x.id === b.category_id)?.name ?? "it";
+        if (!reason && b.status !== "started" && b.status !== "caught_up" && b.status !== "skipped") {
+          return { body: `Why skip ${name}? ${SKIP_REASONS.map((r, i) => `${i + 1} ${r}`).join(", ")}, or your own words.`, kind: "ask_reason", planned: b.id };
+        }
+        // Already started or skipped: the function says so, whatever the reason.
+        const r = await must<{ block: Block }>(db.rpc("cadence_skip_session_as", { uid, p_id: b.id, p_reason: reason ?? "-" }));
+        return { body: `Skipped ${nameOf(r.block)} at ${sayClock(tz, new Date(r.block.starts_at))}. Reply with a time if you want it later.`, planned: r.block.id };
+      }
+
+      case "done": {
+        const [running] = await must<{ id: string }[]>(own("sessions", "id").is("ended_at", null).order("started_at", { ascending: false }).limit(1));
+        if (!running) return { body: "No session is running." };
+        const r = await must<{ session_id: string; minutes: number; category: string | null; note?: string }>(
+          db.rpc("cadence_finish_session_as", { uid, p_session: null, p_minutes: c.minutes ?? null }),
+        );
+        return { body: `Finished ${r.category ?? "your session"}: ${minutesOf(r.minutes)}.${r.note ? ` ${r.note}` : ""}${c.minutes === undefined ? " If it was less, reply with the minutes." : ""}`, session: r.session_id };
+      }
+
+      case "minutes": {
+        // Never the running session: this only corrects one that ended.
+        const ended = await must<{ id: string }[]>(
+          own("sessions", "id").gt("ended_at", dayBegins(tz, now).toISOString()).order("ended_at", { ascending: false }).limit(20),
+        );
+        const texted = texts.find((t) => t.session_id && ended.some((s) => s.id === t.session_id))?.session_id;
+        let target: string | null | undefined = texted ?? ended[0]?.id;
+        if (c.category && ended.length) {
+          const blocks = await must<{ session_id: string }[]>(own("session_blocks", "session_id").eq("category_id", c.category.id).in("session_id", ended.map((s) => s.id)));
+          target = ended.find((s) => blocks.some((b) => b.session_id === s.id))?.id;
+        }
+        if (!target) return { body: `No ${c.category ? `${c.category.name} ` : ""}session has ended today. To end one that's running, reply DONE.` };
+        const r = await must<{ minutes: number; category: string | null }>(db.rpc("cadence_finish_session_as", { uid, p_session: target, p_minutes: c.minutes }));
+        return { body: `${r.category ?? "Session"}: ${minutesOf(r.minutes)}.`, session: target };
+      }
+
+      case "today": {
+        const blocks = await must<(Row & { session_id: string | null })[]>(
+          own("planned_sessions", `${COLS}, session_id`).gte("starts_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 1).toISOString())
+            .order("starts_at", { ascending: true }),
+        );
+        if (!blocks.length) return { body: "Nothing planned today. Reply SAME to copy your last planned day, or something like bass 4pm." };
+        const running = await must<{ id: string }[]>(own("sessions", "id").is("ended_at", null));
+        const status = (b: Row & { session_id: string | null }) =>
+          b.status === "started" ? (running.some((s) => s.id === b.session_id) ? "running" : "done")
+          : b.status === "caught_up" ? "done"
+          : b.status === "planned" && Date.parse(b.starts_at) <= now.getTime() ? "now, not started" : b.status;
+        const all = new Map((await must<Named[]>(own("categories", "id, name"))).map((x) => [x.id, x.name]));
+        return { body: ["Today:", ...blocks.map((b) => `${range(b)} ${all.get(b.category_id ?? "") ?? "Session"}: ${status(b)}`)].join("\n") };
+      }
+
+      case "same": {
+        const r = await must<{ added: Block[]; past: { category: string; starts_at: string }[] }>(db.rpc("cadence_copy_day_as", { uid }));
+        const gone = r.past.map((p) => `${p.category} ${sayClock(tz, new Date(p.starts_at))}`).join(", ");
+        const added = r.added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ");
+        return { body: `${added ? `Planned today: ${added}.` : "Nothing to copy: every time has passed. Reply like bass 4pm."}${gone ? ` Left out, already past: ${gone}.` : ""}` };
+      }
+
+      case "plan": {
+        const [only] = c.lines;
+        // One category and a time moves its block if it has one. A list always adds.
+        if (c.lines.length === 1 && only.category && only.at !== "past") {
+          const b = await findBlock(only.category, false);
+          if (b) return move(b, only.at);
+        }
+        const [added, clashes, notes]: [Block[], Block[], string[]] = [[], [], []];
+        for (const l of c.lines) {
+          if (!l.category) notes.push(`You have no category called ${l.name}.${known()}`);
+          else if (l.at === "past") notes.push(`That time for ${l.category.name} has already passed today.`);
+          else {
+            const r = await must<{ block: Block; overlaps: Block[] }>(db.rpc("cadence_add_session_as", { uid, p_category: l.category.id, p_starts: l.at.toISOString() }));
+            added.push(r.block);
+            clashes.push(...r.overlaps);
+          }
+        }
+        const said = added.length ? [`Planned ${added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ")}.${overlapNote([...new Map(clashes.map((b) => [b.id, b])).values()])}`] : [];
+        return { body: [...said, ...notes].join(" "), planned: added.length === 1 ? added[0].id : null };
+      }
+
+      case "shorter":
+      case "drop": {
+        const last = await lastTexted();
+        const category = c.category ?? categories.find((x) => x.id === last?.category_id);
+        if (!category) return { body: `Which category? Reply like ${c.do} bass.` };
+        if (c.do === "drop") {
+          const { dropped } = await must<{ dropped: number }>(db.rpc("cadence_drop_as", { uid, p_category: category.id }));
+          return { body: dropped ? `Dropped ${category.name} for the rest of this week: ${dropped} block${dropped === 1 ? "" : "s"} skipped.` : `There are no more ${category.name} blocks this week.` };
+        }
+        const r = await must<{ added: boolean; blocks: Block[] }>(
+          db.rpc("cadence_shorten_as", { uid, p_category: category.id, p_block: last?.category_id === category.id ? last.id : null }),
+        );
+        const google = await syncGoogle(r.blocks);
+        const list = r.blocks.map(range).join(", ");
+        return { body: `${r.added ? `Planned a shorter ${category.name}` : `Shortened ${category.name}`}: ${list}.${google}`, planned: r.blocks[0].id };
+      }
+
+      case "pause": {
+        const back = dayBegins(tz, now, c.days);
+        await must(db.from("day_settings").update({ texts_paused_until: localDate(tz, now, c.days) }).eq("user_id", uid).select("user_id"));
+        const day = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric" }).format(back).replace(/,/g, "");
+        return { body: `Texts are paused until ${c.days === 1 ? "tomorrow" : day}. Reply RESUME to turn them back on.` };
+      }
+      case "resume":
+        await must(db.from("day_settings").update({ texts_paused_until: null }).eq("user_id", uid).select("user_id"));
+        return { body: "Texts are back on." };
+    }
+  };
+
+  try {
+    return await run(cmd);
+  } catch (e) {
+    if (!(e instanceof Refusal)) throw e;
+    // What to reply next, where the refusal doesn't say.
+    const body = e.message.replace(/Finish it first\.$/, "Reply DONE to finish it first.").replace(/Move it to a new time( first| instead)?\.$/, "Reply with a new time, like 4pm.");
+    return { body, planned: texts.find((t) => t.planned_id)?.planned_id ?? null };
+  }
+}

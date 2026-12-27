@@ -37,7 +37,7 @@ Claude reaches Cadence through a remote MCP server, the `cadence-mcp` Edge Funct
 ## Session actions (connector 1.2)
 
 - **Four tools, four functions.** `move_planned_session`, `start_planned_session`, `skip_planned_session` and `finish_session` each call one function in `supabase/session-actions.sql`, which checks the rules and writes in one transaction. Refusals are written for the user, and the tools pass them on as they are.
-- **Who can call them.** The tools call `cadence_move_session()` and so on, which act on `auth.uid()`. Those wrap `…_as(uid, …)`, granted only to `service_role`, for text replies. They bypass RLS, so every query in them filters by that user id.
+- **Who can call them.** The tools call `cadence_move_session()` and so on, which act on `auth.uid()`. Those wrap `…_as(uid, …)`, granted only to `service_role`, which text replies use (`_shared/replies.ts`). They bypass RLS, so every query in them filters by that user id.
 - **A miss stays on record.** Moving a missed or skipped block plans a new one and leaves the old one's status alone. The Google event moves to the new block. Asking twice for the same time finds the block made the first time.
 - **Starting** picks tasks with `_shared/plan.ts`, which `suggest_split` also uses. Unlike the app, it drops tasks that don't fit, so the timers never run past the planned end. A category with no open tasks gets one timed block without a task.
 - **Sessions started here have `source = 'claude'`,** so `cadence_session_tick()` in `text-reminders.sql` moves them from block to block and closes them. One whose last timer has run out doesn't stop the next from starting in the 90 seconds before the job closes it.

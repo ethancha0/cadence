@@ -9,6 +9,9 @@
 --   cadence_skip_session(p_id, p_reason)              the skipped block
 --   cadence_finish_session(p_session, p_minutes)      the minutes logged
 --
+-- Four more plan by text, and exist only as _as functions: add a block, copy the last planned day, and shorten or drop a
+-- category's blocks for the rest of the week.
+--
 -- Those act for the signed-in user. Each wraps a version ending in _as that takes a user id, which only the service
 -- role can call (for texting). The service role bypasses row-level security, so every _as function filters by that id.
 --
@@ -67,12 +70,21 @@ language sql immutable set search_path = public as $$
   select b.resumed_at + greatest(0, b.planned_minutes * 60 - b.spent_seconds) * interval '1 second'
 $$;
 
+-- The user's other blocks at the same time.
+create or replace function cadence_overlaps_json(p planned_sessions) returns jsonb
+language sql stable set search_path = public as $$
+  select coalesce(jsonb_agg(cadence_block_json(o) order by o.starts_at), '[]')
+  from planned_sessions o
+  where o.user_id = p.user_id and o.id <> p.id and o.status not in ('skipped', 'missed')
+    and o.starts_at < p.ends_at and o.ends_at > p.starts_at
+$$;
+
 -- ---------- move ----------
 
 create or replace function cadence_move_session_as(uid uuid, p_id uuid, p_starts timestamptz, p_ends timestamptz default null)
 returns jsonb
 language plpgsql set search_path = public as $$
-declare p planned_sessions; moved planned_sessions; new_end timestamptz; is_new boolean := false; clashes jsonb;
+declare p planned_sessions; moved planned_sessions; new_end timestamptz; is_new boolean := false;
 begin
   p := cadence_own_block(uid, p_id);
   if p.status in ('started', 'caught_up') then
@@ -105,11 +117,7 @@ begin
     end if;
   end if;
 
-  select coalesce(jsonb_agg(cadence_block_json(o) order by o.starts_at), '[]') into clashes
-  from planned_sessions o
-  where o.user_id = uid and o.id <> moved.id and o.status not in ('skipped', 'missed')
-    and o.starts_at < moved.ends_at and o.ends_at > moved.starts_at;
-  return jsonb_build_object('block', cadence_block_json(moved), 'new_block', is_new, 'overlaps', clashes);
+  return jsonb_build_object('block', cadence_block_json(moved), 'new_block', is_new, 'overlaps', cadence_overlaps_json(moved));
 end $$;
 
 -- ---------- start ----------
@@ -142,6 +150,7 @@ begin
       update session_blocks set spent_seconds = greatest(spent_seconds, planned_minutes * 60), resumed_at = null, ended_at = cadence_block_zero(b)
       where id = b.id and ended_at is null;
       update sessions set ended_at = coalesce(b.ended_at, cadence_block_zero(b)) where id = s.id;
+      perform cadence_text_end(s.id); -- as the job would have
     elsif b.ended_at is not null then
       raise exception 'Another session is waiting for its note. Finish it first.';
     else
@@ -266,6 +275,109 @@ begin
     'category', (select name from categories where id = b.category_id)) || case when note is null then '{}' else jsonb_build_object('note', note) end;
 end $$;
 
+-- ---------- planning by text ----------
+
+-- One block, as long as that category's last one, or 30 minutes. Asked twice, it finds the one it made.
+create or replace function cadence_add_session_as(uid uuid, p_category uuid, p_starts timestamptz) returns jsonb
+language plpgsql set search_path = public as $$
+declare len interval; p planned_sessions;
+begin
+  if not exists (select 1 from categories where id = p_category and user_id = uid) then raise exception 'There is no category with that id.'; end if;
+  if p_starts < date_trunc('minute', now()) then raise exception 'That start time is in the past.'; end if;
+  select * into p from planned_sessions where user_id = uid and category_id = p_category and starts_at = p_starts and status = 'planned' limit 1;
+  if not found then
+    select least(greatest(ends_at - starts_at, interval '15 minutes'), interval '8 hours') into len
+    from planned_sessions where user_id = uid and category_id = p_category order by starts_at desc limit 1;
+    insert into planned_sessions (user_id, category_id, starts_at, ends_at)
+    values (uid, p_category, p_starts, p_starts + coalesce(len, interval '30 minutes')) returning * into p;
+  end if;
+  return jsonb_build_object('block', cadence_block_json(p), 'overlaps', cadence_overlaps_json(p));
+end $$;
+
+-- Today gets the blocks of the last day that had any: same categories, times and lengths, without their tasks.
+-- Times already past are left out and returned in `past`. A block that's already there isn't added twice.
+create or replace function cadence_copy_day_as(uid uuid) returns jsonb
+language plpgsql set search_path = public as $$
+declare z text := cadence_tz((select timezone from day_settings where user_id = uid)); today date := cadence_local_day(uid, now());
+  from_day date; r record; p planned_sessions; added jsonb := '[]'; past jsonb := '[]';
+begin
+  select max(cadence_local_day(uid, b.starts_at)) into from_day
+  from planned_sessions b join categories c on c.id = b.category_id and not c.archived
+  where b.user_id = uid and b.starts_at < today::timestamp at time zone z;
+  if from_day is null then raise exception 'There is no earlier planned day to copy.'; end if;
+
+  for r in
+    select distinct on (at, b.category_id) (today + (b.starts_at at time zone z)::time) at time zone z as at,
+      b.ends_at - b.starts_at as len, b.category_id, b.label, c.name
+    from planned_sessions b join categories c on c.id = b.category_id and not c.archived
+    where b.user_id = uid and cadence_local_day(uid, b.starts_at) = from_day
+    order by at, b.category_id, b.created_at
+  loop
+    if r.at < date_trunc('minute', now()) then
+      past := past || jsonb_build_object('category', r.name, 'starts_at', r.at);
+      continue;
+    end if;
+    select * into p from planned_sessions where user_id = uid and category_id = r.category_id and starts_at = r.at and status = 'planned' limit 1;
+    if not found then
+      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label) values (uid, r.category_id, r.at, r.at + r.len, r.label) returning * into p;
+    end if;
+    added := added || cadence_block_json(p);
+  end loop;
+  return jsonb_build_object('day', from_day, 'added', added, 'past', past);
+end $$;
+
+-- Midnight at the end of the user's week, which starts on Monday as on the Week page.
+create or replace function cadence_week_ends(uid uuid) returns timestamptz
+language sql stable set search_path = public as $$
+  select (date_trunc('week', now() at time zone z) + interval '7 days') at time zone z
+  from (select cadence_tz((select timezone from day_settings where user_id = uid)) as z) t
+$$;
+
+-- Half as long, to the nearest 5 minutes and never under 15.
+create or replace function cadence_half(len interval) returns interval
+language sql immutable set search_path = public as $$
+  select greatest(15, round(extract(epoch from len) / 600) * 5) * interval '1 minute'
+$$;
+
+-- SHORTER: halve the category's blocks still to come this week. If there are none, plan one tomorrow at the same time as
+-- p_block (the one that was missed), half as long.
+create or replace function cadence_shorten_as(uid uuid, p_category uuid, p_block uuid default null) returns jsonb
+language plpgsql set search_path = public as $$
+declare z text := cadence_tz((select timezone from day_settings where user_id = uid)); ids uuid[]; was planned_sessions; p planned_sessions;
+  new_start timestamptz;
+begin
+  with cut as (
+    update planned_sessions set ends_at = starts_at + least(ends_at - starts_at, cadence_half(ends_at - starts_at))
+    where user_id = uid and category_id = p_category and status = 'planned' and starts_at > now() and starts_at < cadence_week_ends(uid)
+    returning id
+  ) select array_agg(id) into ids from cut;
+  if ids is not null then
+    return jsonb_build_object('added', false, 'blocks',
+      (select jsonb_agg(cadence_block_json(b) order by b.starts_at) from planned_sessions b where b.id = any(ids)));
+  end if;
+
+  select * into was from planned_sessions where user_id = uid and category_id = p_category
+  order by id is not distinct from p_block desc, starts_at desc limit 1;
+  if not found then raise exception 'There are no blocks in that category to shorten.'; end if;
+  new_start := (cadence_local_day(uid, now()) + 1 + (was.starts_at at time zone z)::time) at time zone z;
+  select * into p from planned_sessions where user_id = uid and category_id = p_category and status = 'planned' and starts_at = new_start limit 1;
+  if not found then
+    insert into planned_sessions (user_id, category_id, starts_at, ends_at, label)
+    values (uid, p_category, new_start, new_start + cadence_half(was.ends_at - was.starts_at), was.label) returning * into p;
+  end if;
+  return jsonb_build_object('added', true, 'blocks', jsonb_build_array(cadence_block_json(p)));
+end $$;
+
+-- DROP: skip the category's blocks that are left this week.
+create or replace function cadence_drop_as(uid uuid, p_category uuid) returns jsonb
+language sql volatile set search_path = public as $$
+  with gone as (
+    update planned_sessions set status = 'skipped', skip_reason = 'Dropped this week'
+    where user_id = uid and category_id = p_category and status = 'planned' and ends_at > now() and starts_at < cadence_week_ends(uid)
+    returning id
+  ) select jsonb_build_object('dropped', count(*)) from gone
+$$;
+
 -- ---------- for the signed-in user ----------
 
 create or replace function cadence_uid() returns uuid
@@ -289,11 +401,21 @@ language sql volatile security definer set search_path = public as $$ select cad
 
 -- ---------- who can call what ----------
 
+-- The _as functions run with their caller's rights, and the Edge Function reads these tables. Supabase grants this by
+-- default; this covers projects where that's turned off.
+grant select, insert, update on planned_sessions, sessions, session_blocks to service_role;
+grant select on tasks, categories, text_messages to service_role;
+grant select, update on day_settings to service_role;
+
 do $$
 declare f text;
 begin
+  if to_regclass('google_connections') is not null then -- google.sql, optional
+    grant select, update on google_connections to service_role;
+  end if;
   foreach f in array array[
-    'cadence_block_json(planned_sessions)', 'cadence_local_day(uuid, timestamptz)', 'cadence_own_block(uuid, uuid)',
+    'cadence_block_json(planned_sessions)', 'cadence_overlaps_json(planned_sessions)', 'cadence_week_ends(uuid)', 'cadence_half(interval)',
+    'cadence_local_day(uuid, timestamptz)', 'cadence_own_block(uuid, uuid)',
     'cadence_session_lock(uuid)', 'cadence_open_session(uuid)', 'cadence_block_zero(session_blocks)', 'cadence_uid()'
   ] loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
@@ -301,7 +423,8 @@ begin
   end loop;
   foreach f in array array[
     'cadence_move_session_as(uuid, uuid, timestamptz, timestamptz)', 'cadence_start_session_as(uuid, uuid, jsonb, text)',
-    'cadence_skip_session_as(uuid, uuid, text)', 'cadence_finish_session_as(uuid, uuid, int)'
+    'cadence_skip_session_as(uuid, uuid, text)', 'cadence_finish_session_as(uuid, uuid, int)',
+    'cadence_add_session_as(uuid, uuid, timestamptz)', 'cadence_copy_day_as(uuid)', 'cadence_shorten_as(uuid, uuid, uuid)', 'cadence_drop_as(uuid, uuid)'
   ] loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
     execute format('grant execute on function %s to service_role', f);

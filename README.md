@@ -99,34 +99,57 @@ Settings shows when Cadence last wrote, and any day it couldn't write with the r
 
 ### Text reminders
 
-Cadence texts you when a block starts, 10 minutes in if you haven't started it, after two misses in a row in a category, on mornings with nothing planned, and at wind-down with a recap. The texts link to the pages that start or skip the block. They name the category, never your tasks, because they pass through a shared number.
+Cadence texts you when a block starts, 10 minutes in if you haven't started it, when its session ends, after two misses in a row in a category, on mornings with nothing planned, and at wind-down with a recap. You answer in a few words and Cadence updates itself. Texts name the category, never your tasks, because they pass through a shared number.
 
-It runs with Cadence closed: a Postgres job checks every minute and queues texts in `text_messages`, `pg_net` pings the `cadence-text` Edge Function, and the function sends them through [Sendblue](https://sendblue.com). A second job ends timed blocks whose timer ran out with no window open. If you started from a reminder link, it also moves on to the next block and closes the session, so you can lock your phone.
+| Reply | Does |
+| --- | --- |
+| `GO` | Starts the block. It ends on time with Cadence closed |
+| `4pm`, `4:30`, `tomorrow 9am`, `fri 2pm`, `+30` | Moves it. A bare time is the next one inside your day start and wind-down. A missed or skipped block stays on record, and a new one is added |
+| `SKIP too tired` | Skips it with that reason. `SKIP` alone asks why |
+| `DONE` | Finishes the running session |
+| `20`, after a session ends | Lowers the minutes logged. `bass 20 min` names which session |
+| `TODAY` | Lists today's blocks |
+| `SAME`, or `bass 8:30, leetcode 2` | Copies your last planned day, or plans one block each, as long as that category's last one. They aren't added to Google Calendar |
+| `SHORTER`, `DROP` | Halves, or skips, that category's blocks for the rest of the week |
+| `PAUSE`, `PAUSE 5 days`, `RESUME` | Stops texts for the rest of today or that many days, or turns them back on |
+
+A reply is about the last text from the past 12 hours, unless it names a category: `skip bass`, `leetcode 4pm`, `go bass`. Every change gets an answer, and anything else gets a list of the replies.
+
+It runs with Cadence closed. A Postgres job checks every minute and queues texts in `text_messages`, `pg_net` pings the `cadence-text` Edge Function, and the function sends them through [Sendblue](https://sendblue.com). Replies come back to the same function, which acts on them with the functions in `supabase/session-actions.sql`. A second job ends timed blocks whose timer ran out with no window open. If you started by text, it also moves on to the next block and closes the session.
 
 One-time setup:
 
 1. **Sendblue.** Create an account and text its number once from your phone. It can't text you before that.
-2. **SQL.** Run [`supabase/text-reminders.sql`](supabase/text-reminders.sql) in the SQL editor (after `schema.sql` and `week.sql`; safe to re-run). It replaces the Discord reminder job if you had it. If `create extension` is refused, enable **pg_cron** and **pg_net** under Database → Extensions first.
-3. **Deploy the Edge Function** from the repo root, linked to your project as in step 4 of the Sheet setup above. Make a secret with `openssl rand -hex 32`, then:
+2. **Deploy the Edge Function** from the repo root, linked to your project as in step 4 of the Sheet setup above. Make two secrets with `openssl rand -hex 32`, one for Postgres and one for Sendblue, then:
 
    ```bash
-   npx supabase secrets set CADENCE_TEXT_SECRET=<the value from openssl> SENDBLUE_API_KEY_ID=<key id> SENDBLUE_API_SECRET_KEY=<secret key> SENDBLUE_FROM_NUMBER=<your Sendblue number, like +15551234567>
+   npx supabase secrets set CADENCE_TEXT_SECRET=<the first> SENDBLUE_WEBHOOK_SECRET=<the second> SENDBLUE_API_KEY_ID=<key id> SENDBLUE_API_SECRET_KEY=<secret key> SENDBLUE_FROM_NUMBER=<your Sendblue number, like +15551234567>
    ```
 
    ```bash
    npx supabase functions deploy cadence-text --no-verify-jwt
    ```
 
-   Postgres calls it, not a signed-in browser, so the function checks `CADENCE_TEXT_SECRET` instead and does nothing without it.
-4. **Tell Postgres where the function is.** In the SQL editor, with your project ref and the same secret:
+   Neither Postgres nor Sendblue is a signed-in user, so the function checks those secrets instead and does nothing without them. To move Google Calendar events along with their blocks, it also needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, the same two as the Claude connector.
+3. **Point Sendblue at it**, with the second secret:
+
+   ```bash
+   curl -X POST https://api.sendblue.com/api/account/webhooks \
+     -H "sb-api-key-id: <key id>" -H "sb-api-secret-key: <secret key>" -H "Content-Type: application/json" \
+     -d '{"type":"receive","webhooks":[{"url":"https://<your-project-ref>.supabase.co/functions/v1/cadence-text/inbound","secret":"<the second>"}]}'
+   ```
+4. **SQL.** Run [`supabase/text-reminders.sql`](supabase/text-reminders.sql), then [`supabase/session-actions.sql`](supabase/session-actions.sql), in the SQL editor (after `schema.sql` and `week.sql`; safe to re-run). The first replaces the Discord reminder job if you had it. If `create extension` is refused, enable **pg_cron** and **pg_net** under Database → Extensions first.
+5. **Tell Postgres where the function is.** In the SQL editor, with your project ref and the first secret:
 
    ```sql
    select vault.create_secret('https://<your-project-ref>.supabase.co/functions/v1/cadence-text', 'cadence_text_url');
-   select vault.create_secret('<the value from openssl>', 'cadence_text_secret');
+   select vault.create_secret('<the first>', 'cadence_text_secret');
    ```
-5. **In Cadence, on your deployed site: Settings → Texts.** Save your phone number, then **Send test message**. Saving also stores the site's address for the links, so do it there and not on `localhost`.
+6. **In Cadence: Settings → Texts.** Save your phone number, then **Send test message**. Reply `TODAY` to check that replies work.
 
-Settings shows whether texts are working, with the last error if they aren't. A failed text is tried three times, a late one is dropped, and no more than 20 go out in a day. *Pause* stops everything until the date you pick, and blocks missed while paused don't count toward a call-out. Function logs are under **Edge Functions → cadence-text → Logs**.
+Updating from texts with links: add `SENDBLUE_WEBHOOK_SECRET`, deploy again, do step 3, and only then step 4, so no text asks for a reply before replies work.
+
+Settings shows whether texts are working, with the last error if they aren't. A failed text is tried three times and a late one is dropped. No more than 20 reminders and 60 answers go out in a day. *Pause* stops reminders until the date you pick, and blocks missed while paused don't count toward a call-out. Function logs are under **Edge Functions → cadence-text → Logs**. If a reply gets no answer, look there first: a text from any number but the one in Settings is ignored, including one your iPhone sends from an email address (Settings → Apps → Messages → Send & Receive).
 
 ### Claude connector
 
@@ -201,6 +224,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `pnpm test` runs the row logic's tests. |
 | `supabase/text-reminders.sql`, `supabase/functions/cadence-text/`, `supabase/functions/_shared/messenger.ts` | Text reminders: `cadence_reminder_tick()` queues texts, `cadence_session_tick()` ends blocks with no window open, and the Edge Function sends the queue. `messenger.ts` is the only file that knows about Sendblue. |
+| `lib/when.ts`, `supabase/functions/_shared/replies.ts` | Text replies: `when.ts` reads the words and times (pure, unit-tested), `replies.ts` acts on them and writes the answer. `cadence-text/inbound.ts` checks Sendblue's signature first. |
 | `supabase/session-actions.sql`, `supabase/functions/_shared/plan.ts` | Move, start, skip and finish from outside the app: one Postgres function each, and the task picking that `suggest_split` and starting share. The app has its own code for these, in `lib/store.tsx`. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
