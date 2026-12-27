@@ -21,16 +21,18 @@ export interface PlanLine {
   at: Date | "past";
 }
 
+/** `block` is a planned session's id. Only understand.ts sets it, along with a move's or a plan's `minutes`. */
 export type Command =
-  | { do: "go"; category?: Named }
-  | { do: "move"; at: Date | "past" }
+  | { do: "go"; category?: Named; block?: string }
+  | { do: "move"; at: Date | "past"; category?: Named; block?: string; minutes?: number }
   /** Push it back by this long. */
   | { do: "later"; minutes: number }
   /** `rest` is everything after SKIP, in case the leading word wasn't meant as a category. */
-  | { do: "skip"; category?: Named; reason?: string; rest?: string }
+  | { do: "skip"; category?: Named; block?: string; reason?: string; rest?: string }
   | { do: "done"; minutes?: number }
-  | { do: "minutes"; minutes: number; category?: Named }
-  | { do: "plan"; lines: PlanLine[] }
+  | { do: "minutes"; minutes: number; category?: Named; block?: string }
+  /** `add`: always a new block, even for a category that has one. `minutes`: how long. */
+  | { do: "plan"; lines: PlanLine[]; add?: boolean; minutes?: number }
   | { do: "shorter" | "drop"; category?: Named }
   | { do: "pause"; days: number }
   | { do: "same" | "today" | "resume" | "help" | "ignore" };
@@ -71,6 +73,15 @@ function instants(tz: string, naive: number): number[] {
   const hits = offsets.map((o) => naive - o).filter((t) => t + offset(tz, t) === naive);
   return hits.length ? hits.sort((a, b) => a - b) : [naive - Math.min(...offsets)];
 }
+
+/** The instant of a local "YYYY-MM-DDTHH:MM", or null if it isn't one. */
+export function localInstant(tz: string, local: string): Date | null {
+  const naive = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(local) ? Date.parse(`${local}:00Z`) : NaN;
+  return Number.isNaN(naive) ? null : new Date(instants(tz, naive)[0]);
+}
+
+/** An instant as a local "YYYY-MM-DDTHH:MM". */
+export const localStamp = (tz: string, at: Date) => new Date(wall(tz, at.getTime())).toISOString().slice(0, 16);
 
 const midnight = (naive: number) => Math.floor(naive / DAY) * DAY;
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -234,10 +245,20 @@ export function parseReply(raw: string, c: ReplyContext): Command {
   if (c.asked !== "reason") return cmd;
 
   // The last text asked why. Anything that isn't clearly another command is the answer.
+  if (text.endsWith("?")) return cmd;
   const pick = /^([1-3])[.)]?$/.exec(text);
   if (pick) return { do: "skip", reason: SKIP_REASONS[Number(pick[1]) - 1] };
   if (text && (cmd.do === "help" || (cmd.do === "plan" && !cmd.lines.some((l) => l.category)))) return { do: "skip", reason: text };
   return cmd;
+}
+
+/**
+ * Whether a reply says more than the words above can carry: nothing matched, or it's a SKIP that goes on to name a day or
+ * a second thing to do, which would otherwise be taken for its reason.
+ */
+export function unclear(c: Command): boolean {
+  return c.do === "help" || (c.do === "plan" && !c.lines.some((l) => l.category)) ||
+    (c.do === "skip" && /^(?:and|then|everything|all|week|today|tonight|tomorrow|this|next|(?:on )?(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*day)\b/i.test(c.reason ?? ""));
 }
 
 function command(text: string, c: ReplyContext): Command {
@@ -277,7 +298,7 @@ function command(text: string, c: ReplyContext): Command {
   }
 
   if (/^same(?: as (?:yesterday|last time))?$/.test(s)) return { do: "same" };
-  if (/^(?:today|schedule|list)$/.test(s) || (/\btoday\b/.test(s) && /\b(?:what|whats|what's|show|list|schedule|scheduled)\b/.test(s))) return { do: "today" };
+  if (/^(?:today|schedule|list)$/.test(s) || (/\btoday\b/.test(s) && !/\b(?:and|tomorrow|yesterday|week|how)\b/.test(s) && /\b(?:what|whats|what's|show|list|schedule|scheduled)\b/.test(s))) return { do: "today" };
 
   const fix = /^(shorter|shorten|drop)(?: (?:it|(.+?)))??(?: (?:this|for the|the rest of the) week)?$/.exec(s);
   if (fix) {

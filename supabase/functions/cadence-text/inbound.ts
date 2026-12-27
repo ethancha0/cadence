@@ -2,6 +2,7 @@
 import type { Creds } from "../_shared/gcal.ts";
 import { hideNumbers, parseInbound } from "../_shared/messenger.ts";
 import { type Answer, answer } from "../_shared/replies.ts";
+import type { Ask } from "../_shared/understand.ts";
 
 // The supabase-js client, typed loosely as in _shared/replies.ts.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -18,7 +19,7 @@ interface Received {
  * Sendblue sends a webhook again unless it gets a 200, so anything handled, or never going to be, answers 200. The logs
  * name replies by id only: never a phone number or what a text says.
  */
-export async function inbound(req: Request, db: Db, secret: string | undefined, google: Creds, f: typeof fetch = fetch): Promise<Response> {
+export async function inbound(req: Request, db: Db, secret: string | undefined, google: Creds, ask: Ask | null = null, f: typeof fetch = fetch): Promise<Response> {
   if (!secret) {
     console.error("Set the Edge Function secret SENDBLUE_WEBHOOK_SECRET.");
     return new Response("Not set up", { status: 503 });
@@ -42,7 +43,7 @@ export async function inbound(req: Request, db: Db, secret: string | undefined, 
 
   let a: Answer;
   try {
-    a = await answer(db, google, { user_id: m.user_id, body: msg.text, received_at: m.received_at }, f);
+    a = await answer(db, google, { user_id: m.user_id, body: msg.text, received_at: m.received_at }, f, ask);
   } catch (e) {
     console.error(`${m.id}: ${hideNumbers(e instanceof Error ? e.message : String(e))}`);
     a = { body: "Something went wrong in Cadence, so that may not have worked. Reply TODAY to check, or try again." };

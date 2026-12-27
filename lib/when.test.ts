@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type Command, dayBegins, type Hours, localDate, matchCategory, parseReply, parseWhen, type ReplyContext, sayClock, sayRange } from "./when.ts";
+import { type Command, dayBegins, type Hours, localDate, matchCategory, parseReply, parseWhen, type ReplyContext, sayClock, sayRange, localInstant, localStamp, unclear } from "./when.ts";
 
 const LA: Hours = { timezone: "America/Los_Angeles", dayStart: "08:00:00", windDown: "23:00:00" };
 /** A Los Angeles wall-clock time. December is UTC-8. */
@@ -184,4 +184,21 @@ test("saying when, in plain characters", () => {
   assert.equal(range("2027-01-01T09:00", "2027-01-01T10:00"), "Fri 9:00-10:00 AM");
   assert.equal(range("2027-01-08T09:00", "2027-01-08T10:00"), "Fri Jan 8 9:00-10:00 AM");
   assert.equal(sayClock(LA.timezone, la("2026-12-28T00:05")), "12:05 AM");
+});
+
+test("what the words can't carry goes to Claude", () => {
+  for (const s of ["what's tomorrow look like?", "move bass to 5pm", "skip tomorrow's bass", "skip bass and move leetcode to 5", "skip everything today", "done with bass, start leetcode", "how much bass today", "what's on today and tomorrow", "pause until friday"]) {
+    assert.ok(unclear(say(s)), s);
+  }
+  for (const s of ["GO", "4pm", "skip too tired", "skip bass, sore hand", "SKIP", "bass 8:30, leetcode 2", "20", "TODAY", "what do i have scheduled today", "guitar 9, bass 10"]) {
+    assert.ok(!unclear(say(s)), s);
+  }
+  assert.ok(unclear(say("what's tomorrow look like?", { asked: "reason" })), "a question isn't a reason to skip");
+  assert.ok(!unclear(say("mom called", { asked: "reason" })));
+});
+
+test("local times and instants", () => {
+  assert.equal(localInstant(LA.timezone, "2026-12-29T09:00")?.toISOString(), iso("2026-12-29T09:00"));
+  for (const s of ["", "2026-12-29", "2026-13-29T09:00", "2026-12-29T09:00Z", "4pm"]) assert.equal(localInstant(LA.timezone, s), null, s);
+  assert.equal(localStamp(LA.timezone, MON), "2026-12-28T08:20");
 });

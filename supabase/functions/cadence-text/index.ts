@@ -8,12 +8,14 @@
 // Secrets (supabase secrets set …): CADENCE_TEXT_SECRET (same value as the Vault secret cadence_text_secret),
 // SENDBLUE_API_KEY_ID, SENDBLUE_API_SECRET_KEY, SENDBLUE_FROM_NUMBER and SENDBLUE_WEBHOOK_SECRET (the one given to
 // Sendblue with the webhook). GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, if set, let a moved block move its Google event.
+// ANTHROPIC_API_KEY, if set, lets Claude read the replies that aren't one of the usual words.
 // SUPABASE_URL and the secret key (SUPABASE_SECRET_KEYS, or the legacy SUPABASE_SERVICE_ROLE_KEY) are provided by Supabase.
 //
 // Logs name texts by id only: never a phone number or what a text says.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { type MessengerConfig, messengerConfig, send, type SendResult } from "../_shared/messenger.ts";
 import { sameSecret, serviceKey } from "../_shared/server.ts";
+import { claude } from "./claude.ts";
 import { inbound } from "./inbound.ts";
 
 const MAX_TEXTS = 50; // per call; the next tick picks up the rest
@@ -31,7 +33,7 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response("POST only", { status: 405 });
   if (new URL(req.url).pathname.endsWith("/inbound")) {
     const google = { clientId: Deno.env.get("GOOGLE_CLIENT_ID") ?? "", clientSecret: Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "" };
-    return inbound(req, client(), Deno.env.get("SENDBLUE_WEBHOOK_SECRET")?.trim(), google);
+    return inbound(req, client(), Deno.env.get("SENDBLUE_WEBHOOK_SECRET")?.trim(), google, claude(Deno.env.get("ANTHROPIC_API_KEY")?.trim()));
   }
   const secret = Deno.env.get("CADENCE_TEXT_SECRET");
   if (!secret || !sameSecret(req.headers.get("x-cadence-secret") ?? "", secret)) return new Response("Unauthorized", { status: 401 });

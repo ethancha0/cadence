@@ -1,12 +1,13 @@
-// Acts on a text reply and says what happened. lib/when.ts reads the words; the functions in supabase/session-actions.sql
+// Acts on a text reply and says what happened. lib/when.ts reads the words, and Claude the ones it can't (understand.ts); the functions in supabase/session-actions.sql
 // check the rules and write. Runs with the service role, which bypasses row-level security, so every query here filters
 // by the user the phone number belongs to. No npm: imports, so `node --test` can load it.
 //
 // Replies name categories only, never a task or label: they pass through a shared number. Plain characters, for SMS.
 import type { PlannedSession } from "../../../lib/types.ts";
-import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayRange, SKIP_REASONS } from "../../../lib/when.ts";
+import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayRange, SKIP_REASONS, unclear } from "../../../lib/when.ts";
 import { type Creds, GCalError, updateEvent } from "./gcal.ts";
 import { loadPlanning, startBlocks } from "./plan.ts";
+import { type Ask, commandsFrom, type Facts, plainAnswer, promptFor, sinceMonday, SYSTEM } from "./understand.ts";
 
 // The supabase-js client, typed loosely so this file needs no npm: import.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -37,6 +38,8 @@ interface Block {
 }
 
 const HELP = "Reply GO, a time like 4pm or +30, SKIP and why, DONE, TODAY, SAME, a plan like bass 8:30, or PAUSE.";
+const NOT_READ = "I couldn't work that one out.";
+const READS_A_DAY = 60; // texts in 24 hours, after which Claude isn't asked, so a bug or a lost phone can't run up a bill
 const CONTEXT_MS = 12 * 36e5; // a reply is about a text from the past 12 hours
 
 /** A refusal the user should read, as opposed to something breaking. */
@@ -50,14 +53,15 @@ async function must<T>(q: PromiseLike<{ data: unknown; error: { message: string;
   return data as T;
 }
 
-export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch = fetch): Promise<Answer> {
+/** `ask` reads what the parser can't; without it (no API key), those get the list of replies. */
+export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch = fetch, ask: Ask | null = null): Promise<Answer> {
   const uid = m.user_id;
   const now = new Date(m.received_at);
   const own = (table: string, cols: string) => db.from(table).select(cols).eq("user_id", uid);
 
   const [settings, categories, texts] = await Promise.all([
     must<{ timezone: string; day_start: string; wind_down: string }[]>(own("day_settings", "timezone, day_start, wind_down")),
-    must<Named[]>(own("categories", "id, name").eq("archived", false).order("position", { ascending: true })),
+    must<Facts["categories"]>(own("categories", "id, name, weekly_goal_minutes").eq("archived", false).order("position", { ascending: true })),
     must<{ kind: string; planned_id: string | null; session_id: string | null }[]>(
       own("text_messages", "kind, planned_id, session_id").eq("direction", "out").in("status", ["sending", "sent"])
         .gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString()).order("created_at", { ascending: false }).limit(30),
@@ -79,8 +83,9 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   type Row = PlannedSession & { google_event_id: string | null };
   const lastTexted = async (): Promise<Row | undefined> => {
     const id = texts.find((t) => t.planned_id)?.planned_id;
-    return id ? (await must<Row[]>(own("planned_sessions", COLS).eq("id", id)))[0] : undefined;
+    return id ? byId(id) : undefined;
   };
+  const byId = async (id: string): Promise<Row | undefined> => (await must<Row[]>(own("planned_sessions", COLS).eq("id", id)))[0];
   /**
    * The block a reply is about: the last one texted about, or for a named category its running or next block, else its
    * last one missed or skipped today. `open` only takes one that's still planned.
@@ -115,9 +120,9 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     return failed.length ? " Google Calendar wasn't updated." : "";
   };
 
-  const move = async (b: Pick<Row, "id">, at: Date): Promise<Answer> => {
+  const move = async (b: Pick<Row, "id">, at: Date, minutes?: number): Promise<Answer> => {
     const r = await must<{ block: Block; new_block: boolean; overlaps: Block[] }>(
-      db.rpc("cadence_move_session_as", { uid, p_id: b.id, p_starts: at.toISOString(), p_ends: null }),
+      db.rpc("cadence_move_session_as", { uid, p_id: b.id, p_starts: at.toISOString(), p_ends: minutes ? new Date(at.getTime() + minutes * 6e4).toISOString() : null }),
     );
     const google = await syncGoogle([r.block]);
     return { body: `${r.new_block ? "Planned" : "Moved"} ${nameOf(r.block)} ${r.new_block ? "for" : "to"} ${range(r.block)}.${overlapNote(r.overlaps)}${google}`, planned: r.block.id };
@@ -133,7 +138,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         return { body: HELP };
 
       case "go": {
-        const b = await findBlock(c.category, true);
+        const b = c.block ? await byId(c.block) : await findBlock(c.category, true);
         if (!b) return none(c.category, "go bass");
         const { open, ctx } = await loadPlanning(db, uid);
         const r = await must<{ block: Block; ends_at: string }>(
@@ -144,8 +149,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
 
       case "move": {
         if (c.at === "past") return { body: "That time has already passed today. Reply with a later one, or like tomorrow 9am." };
-        const b = await findBlock(undefined, false);
-        return b ? move(b, c.at) : none(undefined, "bass 4pm");
+        const b = c.block ? await byId(c.block) : await findBlock(c.category, false);
+        return b ? move(b, c.at, c.minutes) : none(c.category, "bass 4pm");
       }
 
       case "later": {
@@ -158,7 +163,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
 
       case "skip": {
         let { category, reason } = c;
-        let b = await findBlock(category, false);
+        let b = c.block ? await byId(c.block) : await findBlock(category, false);
         if (!b && category && c.rest) {
           // "skip work ran late", with no Work block: it was a reason all along.
           b = await findBlock(undefined, false);
@@ -190,7 +195,10 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         );
         const texted = texts.find((t) => t.session_id && ended.some((s) => s.id === t.session_id))?.session_id;
         let target: string | null | undefined = texted ?? ended[0]?.id;
-        if (c.category && ended.length) {
+        if (c.block) {
+          const [b] = await must<{ session_id: string | null }[]>(own("planned_sessions", "session_id").eq("id", c.block));
+          target = ended.find((s) => s.id === b?.session_id)?.id;
+        } else if (c.category && ended.length) {
           const blocks = await must<{ session_id: string }[]>(own("session_blocks", "session_id").eq("category_id", c.category.id).in("session_id", ended.map((s) => s.id)));
           target = ended.find((s) => blocks.some((b) => b.session_id === s.id))?.id;
         }
@@ -224,7 +232,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
       case "plan": {
         const [only] = c.lines;
         // One category and a time moves its block if it has one. A list always adds.
-        if (c.lines.length === 1 && only.category && only.at !== "past") {
+        if (!c.add && c.lines.length === 1 && only.category && only.at !== "past") {
           const b = await findBlock(only.category, false);
           if (b) return move(b, only.at);
         }
@@ -234,8 +242,13 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           else if (l.at === "past") notes.push(`That time for ${l.category.name} has already passed today.`);
           else {
             const r = await must<{ block: Block; overlaps: Block[] }>(db.rpc("cadence_add_session_as", { uid, p_category: l.category.id, p_starts: l.at.toISOString() }));
-            added.push(r.block);
-            clashes.push(...r.overlaps);
+            const sized = c.minutes && Date.parse(r.block.ends_at) - Date.parse(r.block.starts_at) !== c.minutes * 6e4
+              ? await must<{ block: Block; overlaps: Block[] }>(db.rpc("cadence_move_session_as", {
+                uid, p_id: r.block.id, p_starts: l.at.toISOString(), p_ends: new Date(l.at.getTime() + c.minutes * 6e4).toISOString(),
+              }))
+              : r;
+            added.push(sized.block);
+            clashes.push(...sized.overlaps);
           }
         }
         const said = added.length ? [`Planned ${added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ")}.${overlapNote([...new Map(clashes.map((b) => [b.id, b])).values()])}`] : [];
@@ -271,12 +284,56 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     }
   };
 
-  try {
-    return await run(cmd);
-  } catch (e) {
-    if (!(e instanceof Refusal)) throw e;
-    // What to reply next, where the refusal doesn't say.
-    const body = e.message.replace(/Finish it first\.$/, "Reply DONE to finish it first.").replace(/Move it to a new time( first| instead)?\.$/, "Reply with a new time, like 4pm.");
-    return { body, planned: texts.find((t) => t.planned_id)?.planned_id ?? null };
-  }
+  const attempt = async (c: Command): Promise<Answer> => {
+    try {
+      return await run(c);
+    } catch (e) {
+      if (!(e instanceof Refusal)) throw e;
+      // What to reply next, where the refusal doesn't say.
+      const body = e.message.replace(/Finish it first\.$/, "Reply DONE to finish it first.").replace(/Move it to a new time( first| instead)?\.$/, "Reply with a new time, like 4pm.");
+      return { body, planned: texts.find((t) => t.planned_id)?.planned_id ?? null };
+    }
+  };
+
+  // ---------- what the parser couldn't read ----------
+
+  const facts = async (): Promise<Facts> => {
+    const [blocks, logged, running, recent] = await Promise.all([
+      must<Facts["blocks"]>(
+        own("planned_sessions", "id, category_id, status, starts_at, ends_at, session_id").gte("starts_at", dayBegins(tz, now, -7).toISOString())
+          .lt("starts_at", dayBegins(tz, now, 8).toISOString()).order("starts_at", { ascending: true }).limit(150),
+      ),
+      must<Facts["logged"]>(
+        own("session_blocks", "session_id, category_id, started_at, spent_seconds").gte("started_at", dayBegins(tz, now, -7 - sinceMonday(tz, now)).toISOString())
+          .order("started_at", { ascending: true }).limit(500),
+      ),
+      must<{ id: string }[]>(own("sessions", "id").is("ended_at", null).order("started_at", { ascending: false }).limit(1)),
+      must<Facts["texts"]>(
+        own("text_messages", "direction, body").in("status", ["sending", "sent", "processed"]).gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString())
+          .order("created_at", { ascending: false }).limit(8),
+      ),
+    ]);
+    return { now, hours, categories, blocks, logged, running: running[0] ?? null, texts: recent.reverse(), about: texts.find((t) => t.planned_id)?.planned_id ?? null };
+  };
+
+  const readByClaude = async (reader: Ask): Promise<Answer> => {
+    const today = await must<unknown[]>(own("text_messages", "id").eq("direction", "in").gt("created_at", new Date(now.getTime() - 864e5).toISOString()).limit(READS_A_DAY + 1));
+    if (today.length > READS_A_DAY) return { body: HELP };
+    const known = await facts();
+    const reading = await reader(SYSTEM, promptFor(m.body, known));
+    const commands = reading && commandsFrom(reading.actions, m.body, known);
+    if (!commands) return { body: `${NOT_READ} ${HELP}` };
+    if (!commands.length) return { body: plainAnswer(reading.answer) ?? `${NOT_READ} ${HELP}`, planned: known.about };
+
+    const said: Answer[] = [];
+    for (const c of commands) {
+      said.push(await attempt(c));
+      if (said.at(-1)?.kind === "ask_reason") break; // the next text answers that question
+    }
+    const last = said.at(-1)!;
+    return { ...last, body: said.map((a) => a.body).filter(Boolean).join("\n") };
+  };
+
+  if (ask && unclear(cmd) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
+  return attempt(cmd);
 }

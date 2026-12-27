@@ -115,6 +115,8 @@ Cadence texts you when a block starts, 10 minutes in if you haven't started it, 
 
 A reply is about the last text from the past 12 hours, unless it names a category: `skip bass`, `leetcode 4pm`, `go bass`. Every change gets an answer, and anything else gets a list of the replies.
 
+**Writing normally (optional).** With a Claude API key, anything that isn't one of those replies goes to Claude: "what's tomorrow look like?", "how much bass this week?", "push thursday's bass to 3 and skip leetcode, sore hand". Claude picks from the same actions or answers in a sentence or two. The same rules decide what's allowed, a skip reason has to be in your own words, and Cadence reports what it changed. It can't log time Cadence didn't track, change past days, or see your tasks. Claude gets your text, the last few texts, your category names and goals, two weeks of block times and statuses, and minutes logged. It isn't sent task titles, block labels or skip reasons saved in the app. The usual replies never go to Claude. Past 60 texts in 24 hours it isn't asked.
+
 It runs with Cadence closed. A Postgres job checks every minute and queues texts in `text_messages`, `pg_net` pings the `cadence-text` Edge Function, and the function sends them through [Sendblue](https://sendblue.com). Replies come back to the same function, which acts on them with the functions in `supabase/session-actions.sql`. A second job ends timed blocks whose timer ran out with no window open. If you started by text, it also moves on to the next block and closes the session.
 
 One-time setup:
@@ -131,6 +133,7 @@ One-time setup:
    ```
 
    Neither Postgres nor Sendblue is a signed-in user, so the function checks those secrets instead and does nothing without them. To move Google Calendar events along with their blocks, it also needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, the same two as the Claude connector.
+   To let Claude read the texts that aren't one of the usual replies, set `ANTHROPIC_API_KEY` too ([Quick capture](#quick-capture) has how to get one). Each of those texts costs a cent or two.
 3. **Point Sendblue at it**, with the second secret:
 
    ```bash
@@ -225,6 +228,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `pnpm test` runs the row logic's tests. |
 | `supabase/text-reminders.sql`, `supabase/functions/cadence-text/`, `supabase/functions/_shared/messenger.ts` | Text reminders: `cadence_reminder_tick()` queues texts, `cadence_session_tick()` ends blocks with no window open, and the Edge Function sends the queue. `messenger.ts` is the only file that knows about Sendblue. |
 | `lib/when.ts`, `supabase/functions/_shared/replies.ts` | Text replies: `when.ts` reads the words and times (pure, unit-tested), `replies.ts` acts on them and writes the answer. `cadence-text/inbound.ts` checks Sendblue's signature first. |
+| `supabase/functions/_shared/understand.ts`, `supabase/functions/cadence-text/claude.ts` | Texts `when.ts` can't read: what Claude is told, the checks on what it says, and the call itself. |
 | `supabase/session-actions.sql`, `supabase/functions/_shared/plan.ts` | Move, start, skip and finish from outside the app: one Postgres function each, and the task picking that `suggest_split` and starting share. The app has its own code for these, in `lib/store.tsx`. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
