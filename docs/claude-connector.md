@@ -7,7 +7,8 @@ Claude reaches Cadence through a remote MCP server, the `cadence-mcp` Edge Funct
 | File | Role |
 | --- | --- |
 | `supabase/functions/cadence-mcp/index.ts` | `Deno.serve` + `@supabase/server`. `withOAuthProtectedResource()` answers `GET …/cadence-mcp/oauth-protected-resource` (RFC 9728) and adds `WWW-Authenticate: Bearer resource_metadata=…` to 401s. `withSupabase({ auth: "user" })` verifies the bearer token against the project's JWKS and hands over a client that carries it. |
-| `supabase/functions/cadence-mcp/server.ts` | The ten tools (`@modelcontextprotocol/server`, zod schemas), registered on a fresh `McpServer` per request because Edge Functions are stateless. |
+| `supabase/functions/cadence-mcp/server.ts` | The fourteen tools (`@modelcontextprotocol/server`, zod schemas), registered on a fresh `McpServer` per request because Edge Functions are stateless. |
+| `supabase/session-actions.sql` | Move, start, skip and finish, one function each (connector 1.2, below). |
 | `supabase/connector.sql` | `cadence_user_tz()`, `cadence_minutes(from_day, to_day)` and `cadence_local_ts(local)`. All `security invoker`, granted to `authenticated` only. |
 | `app/oauth/consent/page.tsx` | Server Component. Reads the request with `getAuthorizationDetails`, then Allow and Deny are one Server Action calling `approveAuthorization` / `denyAuthorization` and redirecting to the returned `redirect_url`. |
 | `components/ClaudeSettings.tsx` | Settings → Claude connector: the address to paste, connected apps (`listGrants`), Disconnect (`revokeGrant`). |
@@ -15,7 +16,7 @@ Claude reaches Cadence through a remote MCP server, the `cadence-mcp` Edge Funct
 ## Decisions
 
 - **The tools run as the user, never with a secret key.** RLS is the only access control, as in the web app, and a bug in a tool can't reach another user's rows. The function holds no secret of its own; `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` only refresh the user's own Google grant.
-- **No delete tools,** and none that start or end sessions or change settings. Done tasks are reversible in the app. Notes are filed with `source = 'claude'`, which `notes` already allowed.
+- **No delete tools,** and none that change settings. Starting and ending sessions was left out at first; connector 1.2 added it. Done tasks are reversible in the app. Notes are filed with `source = 'claude'`, which `notes` already allowed.
 - **Times.** `add_planned_session` takes ISO 8601 with an offset, or a wall-clock `YYYY-MM-DDTHH:MM` that Postgres reads in the user's `day_settings.timezone`, the zone the Week page writes. `list_categories` returns that zone and today's date, so Claude can resolve "tomorrow at 7pm". Date ranges are local dates, matching the Sheet and the Week page.
 - **`suggest_split` reuses `lib/split.ts` unchanged,** with the same context the Plan page builds: the last finished session's minutes per category, and days since each category was touched. With no task ids it picks tasks the way a Week block's **Plan & start** does: the top 1–4 open tasks by due date and priority, one per 35 minutes. To let Deno import `lib/split.ts`, `lib/format.ts` and `lib/types.ts`, their relative imports now carry `.ts` (with `allowImportingTsExtensions` in `tsconfig.json`). The Supabase CLI bundles files from anywhere in the repo.
 - **The consent decision is a Server Action, not a route handler.** Next checks the `Origin` header of Server Action posts, which covers cross-site form posts. Without JavaScript the form still works (a 303 to Claude). The page skips the app chrome (`AppChrome`'s auth paths) because it is a sign-in step.
@@ -32,6 +33,16 @@ Claude reaches Cadence through a remote MCP server, the `cadence-mcp` Edge Funct
 - **No time on tasks.** Tasks only have a `due_date`, so `add_task`'s `due_time` and `duration_minutes` only shape the Google event; Cadence doesn't store the time.
 - **The Week page hides a Google event whose id is a block's `google_event_id`,** so a block made through Claude shows once. If the block is deleted, the event shows again (it's still in Google Calendar).
 - Verified on local Postgres with RLS through the real MCP handler, with Google faked: 31 checks for levels and events, the original 32 checks unchanged, and 5 on a project with the old `sheet-sync.sql` and no `google_event_id`. Unit tests: `cadence-mcp/level.test.ts`, `_shared/gcal.test.ts`.
+
+## Session actions (connector 1.2)
+
+- **Four tools, four functions.** `move_planned_session`, `start_planned_session`, `skip_planned_session` and `finish_session` each call one function in `supabase/session-actions.sql`, which checks the rules and writes in one transaction. Refusals are written for the user, and the tools pass them on as they are.
+- **Who can call them.** The tools call `cadence_move_session()` and so on, which act on `auth.uid()`. Those wrap `…_as(uid, …)`, granted only to `service_role`, for text replies. They bypass RLS, so every query in them filters by that user id.
+- **A miss stays on record.** Moving a missed or skipped block plans a new one and leaves the old one's status alone. The Google event moves to the new block. Asking twice for the same time finds the block made the first time.
+- **Starting** picks tasks with `_shared/plan.ts`, which `suggest_split` also uses. Unlike the app, it drops tasks that don't fit, so the timers never run past the planned end. A category with no open tasks gets one timed block without a task.
+- **Sessions started here have `source = 'claude'`,** so `cadence_session_tick()` in `text-reminders.sql` moves them from block to block and closes them. One whose last timer has run out doesn't stop the next from starting in the 90 seconds before the job closes it.
+- **`finish_session`'s `minutes` is the whole session's total,** and only the last timed block is lowered to reach it. A cut bigger than that block is refused.
+- **Races.** Start and finish take a per-user advisory lock, then lock the session before its blocks, the same order the hard-stop job uses.
 
 ## What was verified (no Supabase project was reachable from the build machine)
 
@@ -65,14 +76,15 @@ Claude reaches Cadence through a remote MCP server, the `cadence-mcp` Edge Funct
 2. `curl -i https://<ref>.supabase.co/functions/v1/cadence-mcp/oauth-protected-resource` returns 200 JSON with `authorization_servers: ["https://<ref>.supabase.co/auth/v1"]`.
 3. `curl -i -X POST https://<ref>.supabase.co/functions/v1/cadence-mcp` returns 401 with a `WWW-Authenticate` header naming that metadata URL.
 4. `curl https://<ref>.supabase.co/.well-known/oauth-authorization-server/auth/v1` lists `registration_endpoint`. If it doesn't, dynamic registration is off.
-5. In Claude, add the custom connector and click Connect. You should land on Cadence's consent page, or on sign-in first. Click Allow, and Claude should show the connector as connected, with ten tools.
+5. In Claude, add the custom connector and click Connect. You should land on Cadence's consent page, or on sign-in first. Click Allow, and Claude should show the connector as connected, with fourteen tools.
 6. Ask Claude "list my categories". The timezone and today's date should match Settings and the Week page.
 7. Ask it to add a task to a category, then to mark it done. The task appears and then disappears from open tasks in Cadence within seconds (Realtime). If that category is mapped to a Sheet goal, the Sheet gets the day's row.
 8. Ask it to plan 45 minutes of a category tomorrow at 7pm. The block appears on the Week page at 7:00 PM local.
 9. Ask for a split of 90 minutes. The minutes add up to 90, with reasons.
 10. Ask it to file a delta under a category. Start a session with a task in that category, and the note appears in the picker.
-11. In Cadence, **Settings → Claude connector → Disconnect**. Claude's next call fails, and reconnecting shows the consent page again.
-12. Sign in as a second account (or ask about a category id from another account). Nothing from the first account is visible.
+11. Ask it to move that session an hour later, then to start it, then to finish it. The Week page follows each time, and starting works with Cadence closed.
+12. In Cadence, **Settings → Claude connector → Disconnect**. Claude's next call fails, and reconnecting shows the consent page again.
+13. Sign in as a second account (or ask about a category id from another account). Nothing from the first account is visible.
 
 ## Known limits
 

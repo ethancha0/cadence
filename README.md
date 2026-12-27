@@ -130,7 +130,7 @@ Settings shows whether texts are working, with the last error if they aren't. A 
 
 ### Claude connector
 
-Add Cadence to Claude as a custom connector, and Claude can read your categories, to-dos, planned sessions, minutes and notes, and add to them. It is a remote MCP server (the `cadence-mcp` Edge Function). Claude signs in through Supabase Auth's OAuth 2.1 server, which is in beta, and you approve it on Cadence's `/oauth/consent` page. Every tool runs as you, so row-level security limits Claude to your rows, as it does in the app. There are no tools to delete anything, start or end a session, or change settings.
+Add Cadence to Claude as a custom connector, and Claude can read your categories, to-dos, planned sessions, minutes and notes, add to them, and move, start, skip or finish a session. It is a remote MCP server (the `cadence-mcp` Edge Function). Claude signs in through Supabase Auth's OAuth 2.1 server, which is in beta, and you approve it on Cadence's `/oauth/consent` page. Every tool runs as you, so row-level security limits Claude to your rows, as it does in the app. There are no tools to delete anything or change settings.
 
 | Tool | What it does |
 | --- | --- |
@@ -142,12 +142,16 @@ Add Cadence to Claude as a custom connector, and Claude can read your categories
 | `suggest_split` | Cadence's own split (`lib/split.ts`) of N minutes across tasks. It only suggests: nothing starts |
 | `add_task`, `complete_task` | Add a to-do, or tick one off. Ticking one off also counts toward the Google Sheet, like doing it in the app. `level` says Full or Minimum for a Sheet-synced category (on `add_task`, the level it logs at when it's ticked off without one). `add_task` with `due_date` and `due_time` also puts it on your Google Calendar |
 | `add_planned_session` | Put a timeblock on the Week page, and on your primary Google Calendar if you connected it (`add_to_google_calendar: false` skips that). Times are read in your timezone; Claude is warned about overlaps. The result has the Google event's id and link |
+| `move_planned_session` | Move a timeblock, with its reminders and the Google Calendar event Cadence made for it. A missed or skipped one stays on record, and a new block is added |
+| `start_planned_session` | Start a block's timer. It runs by itself with Cadence closed and ends on time |
+| `skip_planned_session` | Skip a block, with your reason |
+| `finish_session` | End the running session, or lower the minutes of the last one from today |
 | `add_note` | File a pro and/or delta under a category, saved with source `claude` |
 
-1. **SQL.** Run [`supabase/connector.sql`](supabase/connector.sql) in the SQL editor (safe to re-run). It adds three small functions the tools call (your timezone, minutes per category for a date range, local time to instant), all running as the caller.
+1. **SQL.** Run [`supabase/connector.sql`](supabase/connector.sql) in the SQL editor (safe to re-run). It adds three small functions the tools call (your timezone, minutes per category for a date range, local time to instant), all running as the caller. To move, start, skip and finish sessions, also run [`supabase/text-reminders.sql`](supabase/text-reminders.sql) and then [`supabase/session-actions.sql`](supabase/session-actions.sql); the first also has the job that ends a session on time.
 2. **Asymmetric signing keys.** The function verifies Claude's token against your project's public keys, so the project has to sign tokens with an asymmetric key, not the legacy JWT secret. In **Project Settings → JWT Keys**, click **Migrate JWT secret**, then **Rotate keys** to the new standby key. Signed-in users stay signed in, because the old secret stays trusted. Don't revoke the legacy secret while anything still uses the legacy `anon` or `service_role` keys. Also check that **Project Settings → API Keys** has a publishable key. Supabase passes it to Edge Functions as `SUPABASE_PUBLISHABLE_KEYS`.
 3. **Turn on the OAuth server.** In **Authentication → OAuth Server**, enable it, set **Authorization Path** to `/oauth/consent`, and enable **dynamic client registration** so Claude can register itself. Supabase sends people to *Site URL* + that path, so *Site URL* (step 4 of Connect Supabase) must be where the app runs. With dynamic registration, any app can register, but it still needs you to sign in and click Allow.
-4. **Deploy the function** from the repo root (it bundles `lib/split.ts` and `lib/format.ts` with it):
+4. **Deploy the function** from the repo root (it bundles `lib/split.ts` and `lib/format.ts` with it). Deploy it again after an update that adds tools:
 
    ```bash
    npx supabase functions deploy cadence-mcp --no-verify-jwt
@@ -161,7 +165,7 @@ Add Cadence to Claude as a custom connector, and Claude can read your categories
    npx supabase secrets set GOOGLE_CLIENT_ID=<same as Vercel> GOOGLE_CLIENT_SECRET=<same as Vercel>
    ```
 
-   Without them the tools still work, and their result says why the event wasn't added. Events only get added: moving or deleting the block in Cadence later doesn't change the event.
+   Without them the tools still work, and their result says why the event wasn't added. Moving a block through Claude moves its event. Moving or deleting it in Cadence doesn't change the event.
 5. **In Claude**: **Settings → Connectors → Add custom connector**, and paste the address from Cadence's **Settings → Claude connector** (`https://<your-project-ref>.supabase.co/functions/v1/cadence-mcp`). Click **Connect**, sign in to Cadence if asked, and click **Allow**.
 
 Try "What's on my plate this week?" or "Plan 45 minutes of LeetCode tomorrow at 7pm". **Settings → Claude connector** lists connected apps, with **Disconnect** for each. Function logs are under **Edge Functions → cadence-mcp → Logs**.
@@ -197,6 +201,7 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `app/api/google/*`, `lib/google.ts`, `lib/useGoogleCalendar.ts` | Connect Google Calendar: the OAuth round trip (`connect` → Google → `callback`), the stored grant in `google_connections`, and the import that keeps one feed per Google calendar in `day_settings.calendars`. |
 | `supabase/sheet-sync.sql`, `supabase/functions/sheet-sync/`, `supabase/functions/_shared/sheet.ts` | Google Sheet sync: triggers queue (goal, day) rows in `sheet_sync`, `cadence_sheet_day()` sums a day up, and the Edge Function finds the row (its note key, else the Planned row, else the first empty row) and writes A–H. `pnpm test` runs the row logic's tests. |
 | `supabase/text-reminders.sql`, `supabase/functions/cadence-text/`, `supabase/functions/_shared/messenger.ts` | Text reminders: `cadence_reminder_tick()` queues texts, `cadence_session_tick()` ends blocks with no window open, and the Edge Function sends the queue. `messenger.ts` is the only file that knows about Sendblue. |
+| `supabase/session-actions.sql`, `supabase/functions/_shared/plan.ts` | Move, start, skip and finish from outside the app: one Postgres function each, and the task picking that `suggest_split` and starting share. The app has its own code for these, in `lib/store.tsx`. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
 | `components/Capture.tsx`, `app/api/capture/route.ts`, `lib/capture.ts` | Quick capture: the box, voice recording and suggestion cards; the route that asks Claude for structured suggestions and checks them; the shared types and date helpers. |

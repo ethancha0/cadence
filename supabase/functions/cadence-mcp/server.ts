@@ -5,7 +5,8 @@ import { z } from "npm:zod@^4.3.6";
 import { byDueThenPriority } from "../../../lib/format.ts";
 import { computeSplit } from "../../../lib/split.ts";
 import type { Category, Note, PlanItem, PlannedSession, Task } from "../../../lib/types.ts";
-import { type Creds, createEvent, GCalError, type NewEvent } from "../_shared/gcal.ts";
+import { type Creds, createEvent, GCalError, type NewEvent, updateEvent } from "../_shared/gcal.ts";
+import { loadPlanning, startBlocks, topTasks } from "../_shared/plan.ts";
 import { LEVELS, levelOf, missingColumn, onAdd, onComplete, requested } from "./level.ts";
 
 export type Db = SupabaseClient;
@@ -69,25 +70,44 @@ async function instant(db: Db, raw: string): Promise<string> {
   return new Date(must(await db.rpc("cadence_local_ts", { local: raw.replace(" ", "T") })) as string).toISOString();
 }
 
+/** What supabase/session-actions.sql returns about a block. */
+interface ActionBlock {
+  id: string;
+  category: string | null;
+  label: string;
+  starts_at: string;
+  ends_at: string;
+  google_event_id: string | null;
+}
+
+/** Calls one of the functions in supabase/session-actions.sql. Their refusals are written for the user, so they pass through. */
+async function action<T>(db: Db, fn: string, args: Record<string, unknown>): Promise<T> {
+  const r = await db.rpc(fn, args);
+  if (r.error?.code === "PGRST202" || r.error?.code === "42883") throw new Error("Run supabase/session-actions.sql in the Supabase SQL editor first (see the README).");
+  return must(r) as T;
+}
+const nameOf = (b: Pick<ActionBlock, "label" | "category">) => b.label || b.category || "Session";
+
 /** Tools, registered on a fresh server per request (Edge Functions are stateless). */
 export function cadenceServer(db: Db, opts: Options = {}): McpServer {
-  const server = new McpServer({ name: "cadence", version: "1.1.0" });
+  const server = new McpServer({ name: "cadence", version: "1.2.0" });
   const run = (fn: () => Promise<unknown>) => fn().then(ok, (e) => fail(e instanceof Error ? e.message : String(e)));
   const creds = opts.google ?? { clientId: env("GOOGLE_CLIENT_ID"), clientSecret: env("GOOGLE_CLIENT_SECRET") };
 
-  /** Adds the event to Google Calendar. A failure is reported in the result, never fails the tool: the Cadence write stands. */
-  const toCalendar = async (e: NewEvent) => {
+  /** Writes to Google Calendar. A failure is reported in the result, never fails the tool: the Cadence write stands. */
+  const onCalendar = async (write: () => Promise<{ id: string; link: string | null }>) => {
     try {
-      const { id, link } = await createEvent(db, creds, e, opts.fetch);
+      const { id, link } = await write();
       return { event_id: id, link };
     } catch (err) {
-      if (!(err instanceof GCalError)) console.error("Google Calendar insert failed", err);
+      if (!(err instanceof GCalError)) console.error("Google Calendar write failed", err);
       return {
         error: err instanceof GCalError ? err.message : err instanceof Error && err.name === "TimeoutError" ? "Google timed out." : "Couldn't reach Google.",
         code: err instanceof GCalError ? err.code : "error",
       };
     }
   };
+  const toCalendar = (e: NewEvent) => onCalendar(() => createEvent(db, creds, e, opts.fetch));
 
   // ---------- read ----------
 
@@ -247,7 +267,7 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
     },
     ({ minutes, task_ids, category }) =>
       run(async () => {
-        const open = must(await db.from("tasks").select("*").is("done_at", null)) as Task[];
+        const { open, ctx } = await loadPlanning(db);
         let chosen: Task[];
         if (task_ids?.length) {
           chosen = task_ids.map((id) => {
@@ -258,29 +278,12 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
         } else {
           const cat = category ? (await findCategory(db, category)).id : null;
           // Same pick as a Week block's Plan & start: 1–4 tasks by length.
-          chosen = open.filter((t) => !cat || t.category_id === cat).sort(byDueThenPriority).slice(0, Math.min(4, Math.max(1, Math.floor(minutes / 35))));
+          chosen = topTasks(open, minutes, cat);
         }
         if (!chosen.length) throw new Error("No open tasks to split.");
 
-        // The same context the Plan page builds: the last finished session's minutes per category, and days since each category was touched.
-        const last = must(await db.from("sessions").select("id, planned_minutes").not("ended_at", "is", null).order("started_at", { ascending: false }).limit(1)) as { id: string; planned_minutes: number }[];
-        const blocks = must(await db.from("session_blocks").select("session_id, category_id, spent_seconds, ended_at").not("ended_at", "is", null)) as {
-          session_id: string; category_id: string; spent_seconds: number; ended_at: string;
-        }[];
-        const alloc: Record<string, number> = {};
-        const touched = new Map<string, string>();
-        for (const b of blocks) {
-          if (last[0] && b.session_id === last[0].id) alloc[b.category_id] = (alloc[b.category_id] ?? 0) + Math.round(b.spent_seconds / 60);
-          if ((touched.get(b.category_id) ?? "") < b.ended_at) touched.set(b.category_id, b.ended_at);
-        }
         const cats = new Map((must(await db.from("categories").select("id, name")) as Category[]).map((c) => [c.id, c.name]));
-        const split = computeSplit(chosen, minutes, {
-          lastSession: last[0] ? { planned_minutes: last[0].planned_minutes, alloc } : null,
-          daysSinceTouched: (cid) => {
-            const t = touched.get(cid);
-            return t ? Math.max(0, Math.floor((Date.now() - Date.parse(t)) / 864e5)) : null;
-          },
-        });
+        const split = computeSplit(chosen, minutes, ctx);
         return split.map((s, i) => ({ block: i + 1, task_id: s.task.id, task: s.task.title, category: cats.get(s.task.category_id) ?? null, minutes: s.minutes, why: s.reason }));
       }),
   );
@@ -387,7 +390,7 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
     {
       title: "Plan a session",
       description:
-        "Put a timeblock for a category on the Week page. Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone (see list_categories). Optionally assign tasks; their minutes are split when the session starts. Discord reminders, if set up, cover it like any other block. It also goes on the user's primary Google Calendar if they connected it in Settings (add_to_google_calendar: false to skip): the result's google_calendar has the event id and link, or why it couldn't be added; the session is saved either way. Moving or deleting the block later in Cadence doesn't change that event.",
+        "Put a timeblock for a category on the Week page. Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone (see list_categories). Optionally assign tasks; their minutes are split when the session starts. Text reminders, if set up, cover it like any other block. It also goes on the user's primary Google Calendar if they connected it in Settings (add_to_google_calendar: false to skip): the result's google_calendar has the event id and link, or why it couldn't be added; the session is saved either way. move_planned_session moves that event too; moving or deleting the block in Cadence itself doesn't.",
       inputSchema: z.object({
         category: z.string().describe("Category id or name"),
         starts_at: z.string(),
@@ -434,6 +437,99 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
           ends: localTime(tz, e),
           ...(overlaps.length ? { warning: `Overlaps ${overlaps.length} other planned session(s): ${overlaps.map((o) => localTime(tz, o.starts_at)).join(", ")}` } : {}),
           ...(google_calendar && { google_calendar }),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "move_planned_session",
+    {
+      title: "Move a planned session",
+      description:
+        "Move a timeblock to a new time (get its id from list_planned_sessions). Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone. It keeps its length unless ends_at is given. A missed or skipped session stays on record as it was, and a new block is planned at the new time. Its text reminders go out again, and the Google Calendar event Cadence made for it moves too: google_calendar says how that went, and the session is moved either way. Overlaps with other Cadence blocks are allowed and reported.",
+      inputSchema: z.object({ planned_id: z.uuid(), starts_at: z.string(), ends_at: z.string().optional() }),
+    },
+    ({ planned_id, starts_at, ends_at }) =>
+      run(async () => {
+        const [s, e] = [await instant(db, starts_at), ends_at ? await instant(db, ends_at) : null];
+        const { block, new_block, overlaps } = await action<{ block: ActionBlock; new_block: boolean; overlaps: ActionBlock[] }>(db, "cadence_move_session", {
+          p_id: planned_id, p_starts: s, p_ends: e,
+        });
+        const tz = await timezone(db);
+        const [starts, ends] = [localTime(tz, block.starts_at), localTime(tz, block.ends_at)];
+        const google_calendar = block.google_event_id
+          ? await onCalendar(() => updateEvent(db, creds, block.google_event_id!, { start: block.starts_at, end: block.ends_at, timeZone: tz }, opts.fetch))
+          : undefined;
+        return {
+          message: new_block ? `Planned a new ${nameOf(block)} session for ${starts}. The old one stays on record.` : `Moved ${nameOf(block)} to ${starts}.`,
+          planned_id: block.id,
+          starts,
+          ends,
+          ...(overlaps.length && { warning: `Overlaps ${overlaps.map((o) => `${nameOf(o)} (${localTime(tz, o.starts_at)})`).join(", ")}` }),
+          ...(google_calendar && { google_calendar }),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "start_planned_session",
+    {
+      title: "Start a planned session",
+      description:
+        "Start the timer on a planned session. Only call this when the user says they are starting now, never on their behalf or ahead of time. It uses the tasks assigned to the block, else its category's most pressing ones, split over the minutes left; the planned end doesn't move, so starting late makes it shorter. It then runs by itself with Cadence closed and ends on time. Refused when another session is running or less than 15 minutes are left.",
+      inputSchema: z.object({ planned_id: z.uuid() }),
+    },
+    ({ planned_id }) =>
+      run(async () => {
+        const found = must(await db.from("planned_sessions").select("id, category_id, starts_at, ends_at, plan").eq("id", planned_id)) as PlannedSession[];
+        if (!found.length) throw new Error("There is no planned session with that id.");
+        const { open, ctx } = await loadPlanning(db);
+        const r = await action<{ session_id: string; block: ActionBlock; minutes: number; ends_at: string; blocks: PlanItem[] }>(db, "cadence_start_session", {
+          p_id: planned_id, p_blocks: startBlocks(found[0], open, ctx), p_source: "claude",
+        });
+        const ends = localTime(await timezone(db), r.ends_at);
+        return {
+          message: `Started ${nameOf(r.block)} for ${r.minutes} minutes, until ${ends}.`,
+          session_id: r.session_id,
+          ends,
+          blocks: r.blocks.map((b) => ({ task_id: b.task_id, title: b.task_title, minutes: b.minutes })),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "skip_planned_session",
+    {
+      title: "Skip a planned session",
+      description:
+        "Skip a planned session, or one missed earlier today, with the user's reason. The reason is required and goes in their records and Google Sheet: ask for it, and never invent one. To do it at another time instead, use move_planned_session.",
+      inputSchema: z.object({ planned_id: z.uuid(), reason: z.string().trim().min(1).max(200).describe("In the user's own words") }),
+    },
+    ({ planned_id, reason }) =>
+      run(async () => {
+        const { block } = await action<{ block: ActionBlock }>(db, "cadence_skip_session", { p_id: planned_id, p_reason: reason });
+        return { message: `Skipped ${nameOf(block)} at ${localTime(await timezone(db), block.starts_at)}: ${reason}`, planned_id: block.id };
+      }),
+  );
+
+  server.registerTool(
+    "finish_session",
+    {
+      title: "Finish the session",
+      description:
+        "End the running session now and log the time spent. Call it only when the user says they're done. With minutes, the session's real total: it also lowers what was logged, or corrects the last session if none is running and it ended today. Minutes only go down, and only out of the last timed block. It doesn't mark tasks done: use complete_task for that.",
+      inputSchema: z.object({ minutes: z.number().int().min(0).max(480).optional().describe("The session's real total, if it was less than the timer says") }),
+    },
+    ({ minutes }) =>
+      run(async () => {
+        const r = await action<{ session_id: string; minutes: number; was_running: boolean; category: string | null; note?: string }>(db, "cadence_finish_session", {
+          p_session: null, p_minutes: minutes ?? null,
+        });
+        return {
+          message: `${r.was_running ? "Finished" : "Corrected"} ${r.category ?? "the session"}: ${r.minutes} minutes logged.`,
+          session_id: r.session_id,
+          minutes: r.minutes,
+          ...(r.note && { note: r.note }),
         };
       }),
   );
