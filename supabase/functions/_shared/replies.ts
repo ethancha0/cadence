@@ -2,9 +2,10 @@
 // check the rules and write. Runs with the service role, which bypasses row-level security, so every query here filters
 // by the user the phone number belongs to. No npm: imports, so `node --test` can load it.
 //
-// Replies name categories only, never a task or label: they pass through a shared number. Plain characters, for SMS.
+// They pass through a shared number, so a reply about a block names its category and never a label, and tasks are named
+// only when the text was about tasks. Written like a friend texting: lowercase, no full stop at the end, plain characters.
 import type { PlannedSession } from "../../../lib/types.ts";
-import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayRange, SKIP_REASONS, unclear } from "../../../lib/when.ts";
+import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayDate, sayRange, SKIP_REASONS, unclear } from "../../../lib/when.ts";
 import { type Creds, GCalError, updateEvent } from "./gcal.ts";
 import { loadPlanning, startBlocks } from "./plan.ts";
 import { type Ask, commandsFrom, type Facts, plainAnswer, promptFor, sinceMonday, SYSTEM } from "./understand.ts";
@@ -37,10 +38,13 @@ interface Block {
   google_event_id: string | null;
 }
 
-const HELP = "Reply GO, a time like 4pm or +30, SKIP and why, DONE, TODAY, SAME, a plan like bass 8:30, or PAUSE.";
-const NOT_READ = "I couldn't work that one out.";
+const HELP = "you can say go, a time like 4pm or +30, skip and why, done, today, same, a plan like bass 8:30, or pause";
+const NOT_READ = "hmm didn't get that one.";
 const READS_A_DAY = 60; // texts in 24 hours, after which Claude isn't asked, so a bug or a lost phone can't run up a bill
 const CONTEXT_MS = 12 * 36e5; // a reply is about a text from the past 12 hours
+
+/** The database's sentences are shared with the app and the Claude connector, so they're only made casual here. */
+const casual = (s: string) => (s.charAt(0).toLowerCase() + s.slice(1)).replace(/\.$/, "");
 
 /** A refusal the user should read, as opposed to something breaking. */
 class Refusal extends Error {}
@@ -74,8 +78,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const cmd = parseReply(m.body, { now, hours, categories, asked });
   const nameOf = (b: Pick<Block, "category">) => b.category ?? "Session";
   const range = (b: Pick<Block, "starts_at" | "ends_at">) => sayRange(tz, new Date(b.starts_at), new Date(b.ends_at), now);
-  const known = () => (categories.length ? ` Yours: ${categories.map((c) => c.name).join(", ")}.` : "");
-  const overlapNote = (o: Block[]) => (o.length ? ` Overlaps ${o.map((b) => `${nameOf(b)} at ${sayClock(tz, new Date(b.starts_at))}`).join(" and ")}.` : "");
+  const known = () => (categories.length ? `, you've got ${categories.map((c) => c.name).join(", ")}` : "");
+  const overlapNote = (o: Block[]) => (o.length ? `. heads up, that overlaps ${o.map((b) => `${nameOf(b)} at ${sayClock(tz, new Date(b.starts_at))}`).join(" and ")}` : "");
 
   // ---------- which block ----------
 
@@ -105,7 +109,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     return ahead ?? near.filter((b) => Date.parse(b.starts_at) <= now.getTime()).at(-1);
   };
   const none = (category: Named | undefined, example: string): Answer => ({
-    body: category ? `There's no ${category.name} block to change. Reply like ${category.name.toLowerCase()} 4pm to plan one.` : `Which block? Reply like ${example}, or TODAY to see your blocks.`,
+    body: category ? `don't see a ${category.name} block to change. say ${category.name.toLowerCase()} 4pm and i'll plan one` : `which block? say like ${example}, or today to see what you've got`,
   });
 
   // ---------- actions ----------
@@ -117,7 +121,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     );
     const failed = results.filter((r) => r.status === "rejected");
     for (const r of failed) if (!(r.reason instanceof GCalError)) console.error("Google Calendar write failed", r.reason);
-    return failed.length ? " Google Calendar wasn't updated." : "";
+    return failed.length ? ". couldn't update your google calendar tho" : "";
   };
 
   const move = async (b: Pick<Row, "id">, at: Date, minutes?: number): Promise<Answer> => {
@@ -125,10 +129,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
       db.rpc("cadence_move_session_as", { uid, p_id: b.id, p_starts: at.toISOString(), p_ends: minutes ? new Date(at.getTime() + minutes * 6e4).toISOString() : null }),
     );
     const google = await syncGoogle([r.block]);
-    return { body: `${r.new_block ? "Planned" : "Moved"} ${nameOf(r.block)} ${r.new_block ? "for" : "to"} ${range(r.block)}.${overlapNote(r.overlaps)}${google}`, planned: r.block.id };
+    return { body: `${r.new_block ? "ok, planned" : "moved"} ${nameOf(r.block)} ${r.new_block ? "for" : "to"} ${range(r.block)}${overlapNote(r.overlaps)}${google}`, planned: r.block.id };
   };
-
-  const minutesOf = (n: number) => `${n} min logged`;
 
   const run = async (c: Command): Promise<Answer> => {
     switch (c.do) {
@@ -144,11 +146,11 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         const r = await must<{ block: Block; ends_at: string }>(
           db.rpc("cadence_start_session_as", { uid, p_id: b.id, p_blocks: startBlocks(b, open, ctx), p_source: "text" }),
         );
-        return { body: `Started ${nameOf(r.block)}, until ${sayClock(tz, new Date(r.ends_at))}. Reply DONE if you finish early.`, planned: r.block.id };
+        return { body: `ok ${nameOf(r.block)} is on till ${sayClock(tz, new Date(r.ends_at))}. say done if you finish early`, planned: r.block.id };
       }
 
       case "move": {
-        if (c.at === "past") return { body: "That time has already passed today. Reply with a later one, or like tomorrow 9am." };
+        if (c.at === "past") return { body: "that time already passed today. send a later one, or like tomorrow 9am" };
         const b = c.block ? await byId(c.block) : await findBlock(c.category, false);
         return b ? move(b, c.at, c.minutes) : none(c.category, "bass 4pm");
       }
@@ -172,20 +174,20 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         if (!b) return none(category, "skip bass");
         const name = categories.find((x) => x.id === b.category_id)?.name ?? "it";
         if (!reason && b.status !== "started" && b.status !== "caught_up" && b.status !== "skipped") {
-          return { body: `Why skip ${name}? ${SKIP_REASONS.map((r, i) => `${i + 1} ${r}`).join(", ")}, or your own words.`, kind: "ask_reason", planned: b.id };
+          return { body: `why skip ${name}? ${SKIP_REASONS.map((r, i) => `${i + 1} ${r.toLowerCase()}`).join(", ")}, or just tell me`, kind: "ask_reason", planned: b.id };
         }
         // Already started or skipped: the function says so, whatever the reason.
         const r = await must<{ block: Block }>(db.rpc("cadence_skip_session_as", { uid, p_id: b.id, p_reason: reason ?? "-" }));
-        return { body: `Skipped ${nameOf(r.block)} at ${sayClock(tz, new Date(r.block.starts_at))}. Reply with a time if you want it later.`, planned: r.block.id };
+        return { body: `ok, skipped ${nameOf(r.block)} at ${sayClock(tz, new Date(r.block.starts_at))}. send me a time if you wanna do it later`, planned: r.block.id };
       }
 
       case "done": {
         const [running] = await must<{ id: string }[]>(own("sessions", "id").is("ended_at", null).order("started_at", { ascending: false }).limit(1));
-        if (!running) return { body: "No session is running." };
+        if (!running) return { body: "nothing's running right now" };
         const r = await must<{ session_id: string; minutes: number; category: string | null; note?: string }>(
           db.rpc("cadence_finish_session_as", { uid, p_session: null, p_minutes: c.minutes ?? null }),
         );
-        return { body: `Finished ${r.category ?? "your session"}: ${minutesOf(r.minutes)}.${r.note ? ` ${r.note}` : ""}${c.minutes === undefined ? " If it was less, reply with the minutes." : ""}`, session: r.session_id };
+        return { body: `ok, ${r.category ?? "session"} done, ${r.minutes} min${r.note ? `. ${casual(r.note)}` : ""}${c.minutes === undefined ? ". if it was less just text me the minutes" : ""}`, session: r.session_id };
       }
 
       case "minutes": {
@@ -202,9 +204,9 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           const blocks = await must<{ session_id: string }[]>(own("session_blocks", "session_id").eq("category_id", c.category.id).in("session_id", ended.map((s) => s.id)));
           target = ended.find((s) => blocks.some((b) => b.session_id === s.id))?.id;
         }
-        if (!target) return { body: `No ${c.category ? `${c.category.name} ` : ""}session has ended today. To end one that's running, reply DONE.` };
+        if (!target) return { body: `no ${c.category ? `${c.category.name} ` : ""}session ended today. if one's still running say done` };
         const r = await must<{ minutes: number; category: string | null }>(db.rpc("cadence_finish_session_as", { uid, p_session: target, p_minutes: c.minutes }));
-        return { body: `${r.category ?? "Session"}: ${minutesOf(r.minutes)}.`, session: target };
+        return { body: `got it, ${r.category ?? "that session"} is ${r.minutes} min`, session: target };
       }
 
       case "today": {
@@ -212,21 +214,21 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           own("planned_sessions", `${COLS}, session_id`).gte("starts_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 1).toISOString())
             .order("starts_at", { ascending: true }),
         );
-        if (!blocks.length) return { body: "Nothing planned today. Reply SAME to copy your last planned day, or something like bass 4pm." };
+        if (!blocks.length) return { body: "nothing planned today. say same to copy your last planned day, or something like bass 4pm" };
         const running = await must<{ id: string }[]>(own("sessions", "id").is("ended_at", null));
         const status = (b: Row & { session_id: string | null }) =>
           b.status === "started" ? (running.some((s) => s.id === b.session_id) ? "running" : "done")
           : b.status === "caught_up" ? "done"
           : b.status === "planned" && Date.parse(b.starts_at) <= now.getTime() ? "now, not started" : b.status;
         const all = new Map((await must<Named[]>(own("categories", "id, name"))).map((x) => [x.id, x.name]));
-        return { body: ["Today:", ...blocks.map((b) => `${range(b)} ${all.get(b.category_id ?? "") ?? "Session"}: ${status(b)}`)].join("\n") };
+        return { body: ["here's today:", ...blocks.map((b) => `${range(b)} ${all.get(b.category_id ?? "") ?? "Session"}: ${status(b)}`)].join("\n") };
       }
 
       case "same": {
         const r = await must<{ added: Block[]; past: { category: string; starts_at: string }[] }>(db.rpc("cadence_copy_day_as", { uid }));
         const gone = r.past.map((p) => `${p.category} ${sayClock(tz, new Date(p.starts_at))}`).join(", ");
         const added = r.added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ");
-        return { body: `${added ? `Planned today: ${added}.` : "Nothing to copy: every time has passed. Reply like bass 4pm."}${gone ? ` Left out, already past: ${gone}.` : ""}` };
+        return { body: `${added ? `you're set for today: ${added}` : "those times already passed today. try something like bass 4pm"}${gone && added ? `. left out ${gone}, already passed` : ""}` };
       }
 
       case "plan": {
@@ -238,8 +240,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         }
         const [added, clashes, notes]: [Block[], Block[], string[]] = [[], [], []];
         for (const l of c.lines) {
-          if (!l.category) notes.push(`You have no category called ${l.name}.${known()}`);
-          else if (l.at === "past") notes.push(`That time for ${l.category.name} has already passed today.`);
+          if (!l.category) notes.push(`you don't have a category called ${l.name}${known()}`);
+          else if (l.at === "past") notes.push(`that time for ${l.category.name} already passed today`);
           else {
             const r = await must<{ block: Block; overlaps: Block[] }>(db.rpc("cadence_add_session_as", { uid, p_category: l.category.id, p_starts: l.at.toISOString() }));
             const sized = c.minutes && Date.parse(r.block.ends_at) - Date.parse(r.block.starts_at) !== c.minutes * 6e4
@@ -251,36 +253,67 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
             clashes.push(...sized.overlaps);
           }
         }
-        const said = added.length ? [`Planned ${added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ")}.${overlapNote([...new Map(clashes.map((b) => [b.id, b])).values()])}`] : [];
-        return { body: [...said, ...notes].join(" "), planned: added.length === 1 ? added[0].id : null };
+        const said = added.length ? [`ok, planned ${added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ")}${overlapNote([...new Map(clashes.map((b) => [b.id, b])).values()])}`] : [];
+        return { body: [...said, ...notes].join(". "), planned: added.length === 1 ? added[0].id : null };
       }
 
       case "shorter":
       case "drop": {
         const last = await lastTexted();
         const category = c.category ?? categories.find((x) => x.id === last?.category_id);
-        if (!category) return { body: `Which category? Reply like ${c.do} bass.` };
+        if (!category) return { body: `which one? say like ${c.do} bass` };
         if (c.do === "drop") {
           const { dropped } = await must<{ dropped: number }>(db.rpc("cadence_drop_as", { uid, p_category: category.id }));
-          return { body: dropped ? `Dropped ${category.name} for the rest of this week: ${dropped} block${dropped === 1 ? "" : "s"} skipped.` : `There are no more ${category.name} blocks this week.` };
+          return { body: dropped ? `ok, dropped ${category.name} for the rest of the week, ${dropped} block${dropped === 1 ? "" : "s"} skipped` : `no more ${category.name} blocks this week` };
         }
         const r = await must<{ added: boolean; blocks: Block[] }>(
           db.rpc("cadence_shorten_as", { uid, p_category: category.id, p_block: last?.category_id === category.id ? last.id : null }),
         );
         const google = await syncGoogle(r.blocks);
         const list = r.blocks.map(range).join(", ");
-        return { body: `${r.added ? `Planned a shorter ${category.name}` : `Shortened ${category.name}`}: ${list}.${google}`, planned: r.blocks[0].id };
+        return { body: `${r.added ? `ok, planned a shorter ${category.name}` : `ok, made ${category.name} shorter`}: ${list}${google}`, planned: r.blocks[0].id };
+      }
+
+      case "tasks": {
+        const at = new Date().toISOString();
+        const change = c.done ? { done_at: at, updated_at: at } : c.day ? { due_date: c.day, updated_at: at } : null;
+        // Only what's still open: one could have been ticked off in the app a moment ago.
+        const ids = c.tasks.map((t) => t.id);
+        const rows = await must<{ id: string }[]>(
+          change ? db.from("tasks").update(change).eq("user_id", uid).in("id", ids).is("done_at", null).select("id") : own("tasks", "id").in("id", ids).is("done_at", null),
+        );
+        const tasks = c.tasks.filter((t) => rows.some((r) => r.id === t.id));
+        if (!tasks.length) return { body: "looks like that's already done" };
+        const names = (list: typeof tasks) => list.map((t) => t.title.replace(/\s+/g, " ").trim().slice(0, 80)).join(", ");
+        // One note per category, where the next session there brings it back up.
+        let kept = true;
+        for (const id of c.reason ? new Set(tasks.map((t) => t.category_id)) : []) {
+          const mine = tasks.filter((t) => t.category_id === id);
+          const { error } = await db.from("notes").insert({
+            user_id: uid, category_id: id, task_id: mine.length === 1 ? mine[0].id : null, task_title: names(mine).slice(0, 300), delta: c.reason, source: "claude",
+          });
+          // The tasks have already changed, so say so rather than fail.
+          if (error) {
+            kept = false;
+            console.error("Couldn't save a note", error.code);
+          }
+        }
+        const noted = c.reason ? (kept ? ". noted why too" : ". couldn't save why tho") : "";
+        const many = tasks.length > 1;
+        if (c.done) return { body: `nice, checked off ${names(tasks)}${noted}` };
+        if (c.day) return { body: `ok, moved ${many ? `${tasks.length} things` : names(tasks)} to ${sayDate(c.day, localDate(tz, now))}${many ? `: ${names(tasks)}` : ""}${noted}` };
+        return { body: `${kept ? "got it, wrote that down" : "got it, but i couldn't save that"}. want me to move ${many ? `those ${tasks.length}` : names(tasks)} to another day?` };
       }
 
       case "pause": {
         const back = dayBegins(tz, now, c.days);
         await must(db.from("day_settings").update({ texts_paused_until: localDate(tz, now, c.days) }).eq("user_id", uid).select("user_id"));
         const day = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric" }).format(back).replace(/,/g, "");
-        return { body: `Texts are paused until ${c.days === 1 ? "tomorrow" : day}. Reply RESUME to turn them back on.` };
+        return { body: `ok, i'll leave you alone till ${c.days === 1 ? "tomorrow" : day}. say resume if you want me back sooner` };
       }
       case "resume":
         await must(db.from("day_settings").update({ texts_paused_until: null }).eq("user_id", uid).select("user_id"));
-        return { body: "Texts are back on." };
+        return { body: "i'm back, texts are on again" };
     }
   };
 
@@ -290,8 +323,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     } catch (e) {
       if (!(e instanceof Refusal)) throw e;
       // What to reply next, where the refusal doesn't say.
-      const body = e.message.replace(/Finish it first\.$/, "Reply DONE to finish it first.").replace(/Move it to a new time( first| instead)?\.$/, "Reply with a new time, like 4pm.");
-      return { body, planned: texts.find((t) => t.planned_id)?.planned_id ?? null };
+      const body = e.message.replace(/Finish it first\.$/, "say done to finish it first").replace(/Move it to a new time( first| instead)?\.$/, "send me a new time, like 4pm");
+      return { body: casual(body), planned: texts.find((t) => t.planned_id)?.planned_id ?? null };
     }
   };
 
@@ -308,7 +341,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           .order("started_at", { ascending: true }).limit(500),
       ),
       must<{ id: string }[]>(own("sessions", "id").is("ended_at", null).order("started_at", { ascending: false }).limit(1)),
-      must<Facts["tasks"]>(own("tasks", "category_id, title, due_date").is("done_at", null).order("due_date", { ascending: true, nullsFirst: false }).limit(1000)),
+      must<Facts["tasks"]>(own("tasks", "id, category_id, title, due_date").is("done_at", null).order("due_date", { ascending: true, nullsFirst: false }).limit(1000)),
       must<Facts["texts"]>(
         own("text_messages", "direction, body").in("status", ["sending", "sent", "processed"]).gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString())
           .order("created_at", { ascending: false }).limit(8),
@@ -337,6 +370,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     return { ...last, body: said.map((a) => a.body).filter(Boolean).join("\n") };
   };
 
-  if (ask && unclear(cmd) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
+  // After the check-in, "done" is about the tasks it listed, unless a session is still running.
+  const aboutTasks = cmd.do === "done" && texts[0]?.kind === "recap" && !(await must<unknown[]>(own("sessions", "id").is("ended_at", null).limit(1))).length;
+  if (ask && (unclear(cmd) || aboutTasks) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
   return attempt(cmd);
 }

@@ -34,6 +34,8 @@ export type Command =
   /** `add`: always a new block, even for a category that has one. `minutes`: how long. */
   | { do: "plan"; lines: PlanLine[]; add?: boolean; minutes?: number }
   | { do: "shorter" | "drop"; category?: Named }
+  /** To-dos, not blocks: a new due date ("YYYY-MM-DD"), ticked off, or only `reason` kept as a note. From understand.ts. */
+  | { do: "tasks"; tasks: { id: string; title: string; category_id: string }[]; day?: string; done?: boolean; reason?: string }
   | { do: "pause"; days: number }
   | { do: "same" | "today" | "resume" | "help" | "ignore" };
 
@@ -109,6 +111,15 @@ export function sayRange(tz: string, start: Date, end: Date, now: Date): string 
 export function sayClock(tz: string, at: Date): string {
   const d = new Date(wall(tz, at.getTime()));
   return `${d.getUTCHours() % 12 || 12}:${String(d.getUTCMinutes()).padStart(2, "0")} ${d.getUTCHours() >= 12 ? "PM" : "AM"}`;
+}
+
+/** A local "YYYY-MM-DD" as "today", "tomorrow", "Friday" (within a week) or "Jan 9". `today` is one too. */
+export function sayDate(day: string, today: string): string {
+  const at = Date.parse(day);
+  const days = Math.round((at - Date.parse(today)) / DAY);
+  if (days === 0) return "today";
+  if (days === 1) return "tomorrow";
+  return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...(days > 1 && days < 7 ? { weekday: "long" } : { month: "short", day: "numeric" }) }).format(at);
 }
 
 /** "", "tomorrow ", "yesterday ", "Fri " or "Fri Jan 9 ". */

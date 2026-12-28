@@ -11,6 +11,8 @@ export interface TextSettingsRow {
   remind_nudge: boolean;
   remind_callout: boolean;
   remind_recap: boolean;
+  /** "HH:MM:SS", or null until text-reminders.sql has been run again. */
+  recap_at: string | null;
   /** The local day texts come back on, YYYY-MM-DD. */
   texts_paused_until: string | null;
 }

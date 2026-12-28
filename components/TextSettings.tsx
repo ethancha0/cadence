@@ -13,7 +13,7 @@ const COLUMNS =
 
 const DEFAULTS: TextSettingsRow = {
   phone_e164: null, phone_set_at: null, remind_morning: true, morning_at: "08:15:00",
-  remind_start: true, remind_nudge: true, remind_callout: true, remind_recap: true, texts_paused_until: null,
+  remind_start: true, remind_nudge: true, remind_callout: true, remind_recap: true, recap_at: null, texts_paused_until: null,
 };
 
 type Switch = "remind_morning" | "remind_start" | "remind_nudge" | "remind_callout" | "remind_recap";
@@ -22,7 +22,7 @@ const SWITCHES: { key: Switch; label: string; hint: string }[] = [
   { key: "remind_start", label: "Block start", hint: "when a block begins; call-outs count from these" },
   { key: "remind_nudge", label: "10-minute nudge", hint: "if the block hasn't been started" },
   { key: "remind_callout", label: "Call-outs", hint: "after two misses in a row in a category" },
-  { key: "remind_recap", label: "Nightly recap", hint: "at your wind-down time" },
+  { key: "remind_recap", label: "Nightly check-in", hint: "how today went, and the tasks you still have" },
 ];
 
 /** Postgres "undefined column / table / function" means text-reminders.sql hasn't been run. */
@@ -50,6 +50,21 @@ function statusText(s: TextStatus): string {
 
 const when = (ts: string) => (sameDay(ts, new Date()) ? clockTime(ts) : `${shortDate(ts)}, ${clockTime(ts)}`);
 
+function TimeInput({ label, value, disabled, onSave }: { label: string; value: string; disabled: boolean; onSave: (time: string) => void }) {
+  return (
+    <input
+      key={value}
+      className="input"
+      type="time"
+      aria-label={label}
+      defaultValue={value}
+      disabled={disabled}
+      onBlur={(e) => e.target.value && e.target.value !== value && onSave(e.target.value)}
+      style={{ width: 130 }}
+    />
+  );
+}
+
 /** Settings → Texts: are my reminders working, and which ones do I get? */
 export function TextSettings() {
   const { mode } = useStore();
@@ -64,13 +79,15 @@ export function TextSettings() {
 
   const load = useCallback(async () => {
     const sb = createClient();
-    const [settings, sent] = await Promise.all([
-      sb.from("day_settings").select(COLUMNS).maybeSingle(),
+    const [current, sent] = await Promise.all([
+      sb.from("day_settings").select(`${COLUMNS}, recap_at`).maybeSingle(),
       sb.from("text_messages").select("id, kind, body, status, error, sent_at, created_at").eq("direction", "out").order("created_at", { ascending: false }).limit(20),
     ]);
+    // Before text-reminders.sql is run again there's no recap_at, and everything else still works.
+    const settings = current.error?.code === "42703" ? await sb.from("day_settings").select(COLUMNS).maybeSingle() : current;
     const error = settings.error ?? sent.error;
     if (error) return setProblem(message(error));
-    setSaved((settings.data as TextSettingsRow | null) ?? DEFAULTS);
+    setSaved({ ...DEFAULTS, ...(settings.data as Partial<TextSettingsRow> | null) });
     setTexts((sent.data as TextRow[] | null) ?? []);
     setLoaded(true);
   }, []);
@@ -140,7 +157,7 @@ export function TextSettings() {
       <p className="text-muted small">
         {demo
           ? "Texts you when a block starts, when you haven't started it, and when you keep missing one. Needs Supabase and a Sendblue account (see the README)."
-          : "Cadence texts you when a block starts, even with the app closed. Reply GO to start it, a time like 4pm to move it, or SKIP and why. Texts name the category, never your tasks."}
+          : "Cadence texts you when a block starts, even with the app closed. Reply GO to start it, a time like 4pm to move it, or SKIP and why. Block reminders name the category only. The nightly check-in names your tasks."}
       </p>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-3)" }}>
@@ -198,16 +215,12 @@ export function TextSettings() {
                   {label} <span className="text-muted">· {hint}</span>
                 </span>
               </label>
-              {key === "remind_morning" && (
-                <input
-                  key={saved.morning_at}
-                  className="input"
-                  type="time"
-                  aria-label="Morning plan time"
-                  defaultValue={saved.morning_at.slice(0, 5)}
-                  disabled={off || !saved.remind_morning}
-                  onBlur={(e) => e.target.value && e.target.value !== saved.morning_at.slice(0, 5) && void save({ morning_at: e.target.value })}
-                  style={{ width: 130 }}
+              {(key === "remind_morning" || (key === "remind_recap" && saved.recap_at)) && (
+                <TimeInput
+                  label={`${label} time`}
+                  value={(key === "remind_morning" ? saved.morning_at : saved.recap_at!).slice(0, 5)}
+                  disabled={off || !saved[key]}
+                  onSave={(t) => void save(key === "remind_morning" ? { morning_at: t } : { recap_at: t })}
                 />
               )}
             </div>

@@ -15,6 +15,8 @@ const Output = z.object({
     minutes: z.number().nullable(),
     days: z.number().nullable(),
     reason: z.string().nullable(),
+    tasks: z.array(z.string()).nullable(),
+    day: z.string().nullable(),
   })),
   answer: z.string().nullable(),
 });

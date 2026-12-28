@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type Command, dayBegins, type Hours, localDate, matchCategory, parseReply, parseWhen, type ReplyContext, sayClock, sayRange, localInstant, localStamp, unclear } from "./when.ts";
+import { type Command, dayBegins, type Hours, localDate, matchCategory, parseReply, parseWhen, type ReplyContext, sayClock, sayRange, localInstant, localStamp, sayDate, unclear } from "./when.ts";
 
 const LA: Hours = { timezone: "America/Los_Angeles", dayStart: "08:00:00", windDown: "23:00:00" };
 /** A Los Angeles wall-clock time. December is UTC-8. */
@@ -187,7 +187,7 @@ test("saying when, in plain characters", () => {
 });
 
 test("what the words can't carry goes to Claude", () => {
-  for (const s of ["what's tomorrow look like?", "move bass to 5pm", "skip tomorrow's bass", "skip bass and move leetcode to 5", "skip everything today", "done with bass, start leetcode", "how much bass today", "what's on today and tomorrow", "pause until friday"]) {
+  for (const s of ["what's tomorrow look like?", "move bass to 5pm", "skip tomorrow's bass", "skip bass and move leetcode to 5", "skip everything today", "done with bass, start leetcode", "how much bass today", "what's on today and tomorrow", "pause until friday", "i was busy today, i'll do it tmr", "move lease track to friday", "push everything to monday", "finished the lease track", "all done with those", "do the resume one tomorrow", "yes", "tmr", "bass and leetcode tasks tmr"]) {
     assert.ok(unclear(say(s)), s);
   }
   for (const s of ["GO", "4pm", "skip too tired", "skip bass, sore hand", "SKIP", "bass 8:30, leetcode 2", "20", "TODAY", "what do i have scheduled today", "guitar 9, bass 10"]) {
@@ -201,4 +201,9 @@ test("local times and instants", () => {
   assert.equal(localInstant(LA.timezone, "2026-12-29T09:00")?.toISOString(), iso("2026-12-29T09:00"));
   for (const s of ["", "2026-12-29", "2026-13-29T09:00", "2026-12-29T09:00Z", "4pm"]) assert.equal(localInstant(LA.timezone, s), null, s);
   assert.equal(localStamp(LA.timezone, MON), "2026-12-28T08:20");
+});
+
+test("sayDate", () => {
+  const say = (day: string) => sayDate(day, "2026-12-29"); // a Tuesday
+  assert.deepEqual(["2026-12-29", "2026-12-30", "2027-01-01", "2027-01-04", "2027-01-05", "2027-02-10"].map(say), ["today", "tomorrow", "Friday", "Monday", "Jan 5", "Feb 10"]);
 });

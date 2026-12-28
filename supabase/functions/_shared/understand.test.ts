@@ -17,11 +17,11 @@ const facts: Facts = {
   ],
   logged: [{ session_id: "s0", category_id: "b", started_at: at("2026-12-27T08:30"), spent_seconds: 3000 }, { session_id: "s1", category_id: "l", started_at: at("2026-12-28T10:00"), spent_seconds: 1500 }],
   running: null,
-  tasks: [{ category_id: "l", title: "Two\n  Sum", due_date: "2026-12-28" }, { category_id: "l", title: "Trees", due_date: "2026-12-29" }, { category_id: "b", title: "Buy strings", due_date: "2027-01-05" }, { category_id: "b", title: "Learn a solo", due_date: "2027-01-06" }, { category_id: "b", title: "Fix the amp", due_date: null }],
+  tasks: [{ id: "k1", category_id: "l", title: "Two\n  Sum", due_date: "2026-12-28" }, { id: "k2", category_id: "l", title: "Trees", due_date: "2026-12-29" }, { id: "k3", category_id: "b", title: "Buy strings", due_date: "2027-01-05" }, { id: "k4", category_id: "b", title: "Learn a solo", due_date: "2027-01-06" }, { id: "k5", category_id: "b", title: "Fix the amp", due_date: null }],
   texts: [{ direction: "out", body: "LeetCode now, until 6:30." }],
   about: "p3",
 };
-const act = (a: Partial<Action>): Action => ({ action: "today", block: null, category: null, at: null, minutes: null, days: null, reason: null, ...a });
+const act = (a: Partial<Action>): Action => ({ action: "today", block: null, category: null, at: null, minutes: null, days: null, reason: null, tasks: null, day: null, ...a });
 const one = (a: Partial<Action>, text = "") => commandsFrom([act(a)], text, facts)?.[0] ?? null;
 
 test("the prompt has the clock, the schedule and the minutes", () => {
@@ -43,10 +43,10 @@ test("tasks are counts by due date, on the user's day", () => {
 
 test("open tasks are named, one to a line", () => {
   const p = promptFor("what's past due", facts);
-  for (const s of ["\n- Two Sum (LeetCode, past due, was due Monday 2026-12-28)\n", "\n- Trees (LeetCode, due Tuesday 2026-12-29)\n", "\n- Fix the amp (Bass, no due date)\n"]) assert.ok(p.includes(s), p);
-  const many = promptFor("hi", { ...facts, tasks: Array.from({ length: 130 }, () => ({ category_id: "b", title: "x".repeat(500), due_date: null })) });
-  assert.equal(many.match(/^- x{120} \(/gm)?.length, 100);
-  assert.ok(many.includes("\n- and 30 more\n") && many.includes("130 open"));
+  for (const s of ["\nt1 Two Sum (LeetCode, past due, was due Monday 2026-12-28)\n", "\nt2 Trees (LeetCode, due Tuesday 2026-12-29)\n", "\nt5 Fix the amp (Bass, no due date)\n"]) assert.ok(p.includes(s), p);
+  const many = promptFor("hi", { ...facts, tasks: Array.from({ length: 130 }, (_, i) => ({ id: `k${i}`, category_id: "b", title: "x".repeat(500), due_date: null })) });
+  assert.equal(many.match(/^t\d+ x{120} \(/gm)?.length, 100);
+  assert.ok(many.includes("\nand 30 more\n") && many.includes("130 open"));
   assert.ok(!promptFor("hi", { ...facts, tasks: [] }).includes("Open tasks:"));
 });
 
@@ -90,4 +90,19 @@ test("answers are plain and short", () => {
   const long = plainAnswer("This is a sentence. ".repeat(60))!;
   assert.ok(long.length <= 640 && long.endsWith("sentence."));
   assert.ok(plainAnswer("word ".repeat(300))!.length <= 643);
+});
+
+test("tasks can be moved, ticked off or explained", () => {
+  const text = "i was busy today, i'll do it tmr";
+  const trees = { id: "k2", title: "Trees", category_id: "l" };
+  const amp = { id: "k5", title: "Fix the amp", category_id: "b" };
+  assert.deepEqual(one({ action: "task_move", tasks: ["t2"], day: "2026-12-30", reason: "i was busy today" }, text), { do: "tasks", tasks: [trees], day: "2026-12-30", reason: "i was busy today" });
+  assert.deepEqual(one({ action: "task_move", tasks: ["t2", "t5", "t2"], day: "2026-12-29", reason: "Too tired" }, text), { do: "tasks", tasks: [trees, amp], day: "2026-12-29" }, "a made-up reason is dropped");
+  assert.deepEqual(one({ action: "task_done", tasks: ["t5"] }), { do: "tasks", tasks: [amp], done: true });
+  assert.deepEqual(one({ action: "task_note", tasks: ["t2"], reason: "I was busy today" }, text), { do: "tasks", tasks: [trees], reason: "I was busy today" });
+  for (const a of [
+    { action: "task_move", tasks: ["t2"] }, { action: "task_move", tasks: ["t2"], day: "2026-12-28" }, { action: "task_move", tasks: ["t2"], day: "tomorrow" }, { action: "task_move", tasks: ["t2"], day: "2026-13-01" },
+    { action: "task_move", tasks: ["t2"], day: "2036-12-30" }, { action: "task_move", tasks: [], day: "2026-12-30" }, { action: "task_move", day: "2026-12-30" }, { action: "task_move", tasks: ["t2", "t9"], day: "2026-12-30" },
+    { action: "task_done", tasks: ["t0"] }, { action: "task_done", tasks: ["b1"] }, { action: "task_note", tasks: ["t2"] }, { action: "task_note", tasks: ["t2"], reason: "Too tired" },
+  ] as Partial<Action>[]) assert.equal(one(a, text), null, JSON.stringify(a));
 });

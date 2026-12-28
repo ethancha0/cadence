@@ -46,7 +46,7 @@ export async function inbound(req: Request, db: Db, secret: string | undefined, 
     a = await answer(db, google, { user_id: m.user_id, body: msg.text, received_at: m.received_at }, f, ask);
   } catch (e) {
     console.error(`${m.id}: ${hideNumbers(e instanceof Error ? e.message : String(e))}`);
-    a = { body: "Something went wrong in Cadence, so that may not have worked. Reply TODAY to check, or try again." };
+    a = { body: "ugh something broke on my end, so that might not have worked. say today to check, or try again" };
   }
   const { error: lost } = await db.rpc("cadence_text_reply", {
     p_msg: m.id, p_body: a.body, p_kind: a.kind ?? "reply", p_planned: a.planned ?? null, p_session: a.session ?? null,

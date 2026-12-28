@@ -99,7 +99,9 @@ Settings shows when Cadence last wrote, and any day it couldn't write with the r
 
 ### Text reminders
 
-Cadence texts you when a block starts, 10 minutes in if you haven't started it, when its session ends, after two misses in a row in a category, on mornings with nothing planned, and at wind-down with a recap. You answer in a few words and Cadence updates itself. Texts name the category, never your tasks, because they pass through a shared number.
+Cadence texts you when a block starts, 10 minutes in if you haven't started it, when its session ends, after two misses in a row in a category, on mornings with nothing planned, and at 10 PM with a check-in. You answer in a few words and Cadence updates itself. Texts about a block name only its category, because they pass through a shared number.
+
+The check-in says how today's blocks went, then names every open task due today or before, and asks what happened. With a Claude API key you can answer it normally: "i was busy today, i'll do it tmr" moves the due dates and keeps the reason as a note in that category. "finished the resume one" ticks a task off. It doesn't come on days with nothing planned and nothing due. Change its time, or turn it off, under Settings → Texts.
 
 | Reply | Does |
 | --- | --- |
@@ -115,7 +117,7 @@ Cadence texts you when a block starts, 10 minutes in if you haven't started it, 
 
 A reply is about the last text from the past 12 hours, unless it names a category: `skip bass`, `leetcode 4pm`, `go bass`. Every change gets an answer, and anything else gets a list of the replies.
 
-**Writing normally (optional).** With a Claude API key, anything that isn't one of those replies goes to Claude: "what's tomorrow look like?", "how much bass this week?", "push thursday's bass to 3 and skip leetcode, sore hand". Claude picks from the same actions or answers in a sentence or two. The same rules decide what's allowed, a skip reason has to be in your own words, and Cadence reports what it changed. It can't log time Cadence didn't track, change past days, or change your tasks. Claude gets your text, the last few texts, your category names and goals, two weeks of block times and statuses, minutes logged, and your open tasks with their names and due dates. An answer that names a task passes through Sendblue; reminders and the usual replies still only name the category. It isn't sent block labels or skip reasons saved in the app. The usual replies never go to Claude. Past 60 texts in 24 hours it isn't asked.
+**Writing normally (optional).** With a Claude API key, anything that isn't one of those replies goes to Claude: "what's tomorrow look like?", "how much bass this week?", "push thursday's bass to 3 and skip leetcode, sore hand". Claude picks from the same actions or answers in a sentence or two. The same rules decide what's allowed, a skip reason has to be in your own words, and Cadence reports what it changed. It can't log time Cadence didn't track, change past days, or add, rename or delete tasks. Claude gets your text, the last few texts, your category names and goals, two weeks of block times and statuses, minutes logged, and your open tasks with their names and due dates. An answer that names a task passes through Sendblue; so does the nightly check-in. Other reminders and the usual replies only name the category. It isn't sent block labels or skip reasons saved in the app. The usual replies never go to Claude. Past 60 texts in 24 hours it isn't asked.
 
 It runs with Cadence closed. A Postgres job checks every minute and queues texts in `text_messages`, `pg_net` pings the `cadence-text` Edge Function, and the function sends them through [Sendblue](https://sendblue.com). Replies come back to the same function, which acts on them with the functions in `supabase/session-actions.sql`. A second job ends timed blocks whose timer ran out with no window open. If you started by text, it also moves on to the next block and closes the session.
 
