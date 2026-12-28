@@ -400,6 +400,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
 
   // After the check-in, "done" is about the tasks it listed, unless a session is still running.
   const aboutTasks = cmd.do === "done" && texts[0]?.kind === "recap" && !(await must<unknown[]>(own("sessions", "id").is("ended_at", null).limit(1))).length;
-  if (ask && (unclear(cmd) || aboutTasks) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
+  // "what do i have left today" and "what did i do today" ask for more than the list.
+  const aboutToday = cmd.do === "today" && /\b(?:left|remaining|still|next|did|done|finished|missed)\b/i.test(m.body);
+  if (ask && (unclear(cmd) || aboutTasks || aboutToday) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
   return attempt(cmd);
 }
