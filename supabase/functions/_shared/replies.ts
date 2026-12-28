@@ -298,7 +298,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   // ---------- what the parser couldn't read ----------
 
   const facts = async (): Promise<Facts> => {
-    const [blocks, logged, running, recent] = await Promise.all([
+    const [blocks, logged, running, tasks, recent] = await Promise.all([
       must<Facts["blocks"]>(
         own("planned_sessions", "id, category_id, status, starts_at, ends_at, session_id").gte("starts_at", dayBegins(tz, now, -7).toISOString())
           .lt("starts_at", dayBegins(tz, now, 8).toISOString()).order("starts_at", { ascending: true }).limit(150),
@@ -308,12 +308,15 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           .order("started_at", { ascending: true }).limit(500),
       ),
       must<{ id: string }[]>(own("sessions", "id").is("ended_at", null).order("started_at", { ascending: false }).limit(1)),
+      must<Facts["tasks"]>(own("tasks", "category_id, due_date").is("done_at", null).limit(1000)),
       must<Facts["texts"]>(
         own("text_messages", "direction, body").in("status", ["sending", "sent", "processed"]).gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString())
           .order("created_at", { ascending: false }).limit(8),
       ),
     ]);
-    return { now, hours, categories, blocks, logged, running: running[0] ?? null, texts: recent.reverse(), about: texts.find((t) => t.planned_id)?.planned_id ?? null };
+    return { now, hours, categories, blocks, logged, running: running[0] ?? null,
+      // An archived category's tasks don't show on the Tasks page either.
+      tasks: tasks.filter((t) => categories.some((c) => c.id === t.category_id)), texts: recent.reverse(), about: texts.find((t) => t.planned_id)?.planned_id ?? null };
   };
 
   const readByClaude = async (reader: Ask): Promise<Answer> => {
