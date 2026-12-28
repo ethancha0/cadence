@@ -139,12 +139,13 @@ test("listEvents reads every page of one calendar, timed events only", async () 
   const at = (h: number) => ({ dateTime: `2026-12-22T0${h}:00:00-08:00` });
   const { f, calls } = fakeFetch(
     json({ items: [{ id: "a_1", summary: " Bass ", start: at(1), end: at(2), extendedProperties: { private: { cadence: "planned_session:p1" } } }, { id: "day", start: { date: "2026-12-22" }, end: { date: "2026-12-23" } }], nextPageToken: "p2" }),
-    json({ items: [{ id: "b", start: at(3), end: at(4) }, { id: "c", status: "cancelled" }] }),
+    json({ items: [{ id: "b", start: at(3), end: at(4), colorId: "4", eventLabelId: "u" }, { id: "n", start: at(5), end: at(6), eventLabelId: "u" }, { id: "c", status: "cancelled" }] }),
   );
   const got = await listEvents(fakeDb(conn()), creds, "blocks@group", new Date("2026-12-22T00:00:00Z"), new Date("2026-12-23T00:00:00Z"), f, "u1");
   assert.deepEqual(got, [
-    { id: "a_1", title: "Bass", starts_at: at(1).dateTime, ends_at: at(2).dateTime, source: "planned_session:p1" },
-    { id: "b", title: "", starts_at: at(3).dateTime, ends_at: at(4).dateTime, source: null },
+    { id: "a_1", title: "Bass", starts_at: at(1).dateTime, ends_at: at(2).dateTime, source: "planned_session:p1", color: null },
+    { id: "b", title: "", starts_at: at(3).dateTime, ends_at: at(4).dateTime, source: null, color: "4" },
+    { id: "n", title: "", starts_at: at(5).dateTime, ends_at: at(6).dateTime, source: null, color: "label" },
   ]);
   assert.match(calls[0].url, /\/calendars\/blocks%40group\/events\?.*singleEvents=true/);
   assert.match(calls[1].url, /pageToken=p2/);

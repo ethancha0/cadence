@@ -4,7 +4,7 @@ import { type Action, commandsFrom, type Facts, plainAnswer, promptFor, sinceMon
 
 const at = (s: string) => new Date(`${s}:00-08:00`).toISOString();
 const block = (id: string, category_id: string, from: string, to: string, status: Facts["blocks"][number]["status"], session_id: string | null = null) =>
-  ({ id, category_id, starts_at: at(from), ends_at: at(to), status, session_id });
+  ({ id, category_id, label: "", starts_at: at(from), ends_at: at(to), status, session_id });
 const facts: Facts = {
   now: new Date(at("2026-12-29T18:05")), // a Tuesday
   hours: { timezone: "America/Los_Angeles", dayStart: "08:00:00", windDown: "23:00:00" },
@@ -44,11 +44,30 @@ test("tasks are counts by due date, on the user's day", () => {
 
 test("open tasks are named, one to a line", () => {
   const p = promptFor("what's past due", facts);
-  for (const s of ["\nt1 Two Sum (LeetCode, past due, was due Monday 2026-12-28)\n", "\nt2 Trees (LeetCode, due Tuesday 2026-12-29)\n", "\nt5 Fix the amp (Bass, no due date)\n"]) assert.ok(p.includes(s), p);
+  for (const s of ["\nt1 Two Sum (LeetCode, past due, was due Monday 2026-12-28)\n", "\nt2 Trees (LeetCode, due Tuesday 2026-12-29, maybe in b3)\n", "\nt5 Fix the amp (Bass, no due date)\n"]) assert.ok(p.includes(s), p);
   const many = promptFor("hi", { ...facts, tasks: Array.from({ length: 130 }, (_, i) => ({ id: `k${i}`, category_id: "b", title: "x".repeat(500), due_date: null })) });
   assert.equal(many.match(/^t\d+ x{120} \(/gm)?.length, 100);
   assert.ok(many.includes("\nand 30 more\n") && many.includes("130 open"));
   assert.ok(!promptFor("hi", { ...facts, tasks: [] }).includes("Open tasks:"));
+});
+
+test("a task due today says whether it has a time", () => {
+  const p = promptFor("what's left today", { ...facts, blocks: facts.blocks.filter((b) => b.id !== "p3") });
+  assert.ok(p.includes("t2 Trees (LeetCode, due Tuesday 2026-12-29, no time set aside)"), p);
+});
+
+test("a block marked to be rescheduled says so", () => {
+  const p = promptFor("what do i need to redo", { ...facts, blocks: facts.blocks.map((b) => ({ ...b, redo: b.id === "p2" })) });
+  assert.ok(p.includes("Bass: missed, and they marked it to be rescheduled\n"), p);
+});
+
+test("tasks can be given a new block or one that's there", () => {
+  const tasks = [{ id: "k2", title: "Trees", category_id: "l" }];
+  assert.deepEqual(one({ action: "task_plan", tasks: ["t2"], at: "2026-12-29T20:00", minutes: 45 }), { do: "timeblock", tasks, at: new Date(at("2026-12-29T20:00")), minutes: 45 });
+  assert.deepEqual(one({ action: "task_link", tasks: ["t2"], block: "b3" }), { do: "timeblock", tasks, block: "p3" });
+  for (const bad of [{ action: "task_plan", tasks: ["t2"] }, { action: "task_plan", at: "2026-12-29T20:00" }, { action: "task_plan", tasks: ["t99"], at: "2026-12-29T20:00" }, { action: "task_link", tasks: ["t2"] }, { action: "task_link", block: "b3" }] as Partial<Action>[]) {
+    assert.equal(one(bad), null, JSON.stringify(bad));
+  }
 });
 
 test("sinceMonday goes by the user's day", () => {

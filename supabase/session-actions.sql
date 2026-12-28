@@ -26,6 +26,9 @@ alter table sessions add column if not exists source text not null default 'app'
 alter table planned_sessions add column if not exists google_event_id text;
 -- Cadence just changed this block and is telling Google. Until then, a sync leaves it alone: it may have read the old time.
 alter table planned_sessions add column if not exists calendar_hold timestamptz;
+-- When its event was first seen in a color that means "didn't do it, needs a new time". Kept while the event has that color,
+-- so giving it a new time without changing the color back doesn't mark it again.
+alter table planned_sessions add column if not exists redo_at timestamptz;
 
 -- ---------- helpers ----------
 
@@ -69,6 +72,12 @@ language sql stable set search_path = public as $$
   order by s.started_at desc limit 1
 $$;
 
+-- Counted as done only because its event kept its normal color, so with no session. Until the user says otherwise.
+create or replace function cadence_assumed_done(p planned_sessions) returns boolean
+language sql immutable set search_path = public as $$
+  select p.status = 'caught_up' and p.session_id is null and p.google_event_id is not null
+$$;
+
 -- When a running block's timer reaches zero.
 create or replace function cadence_block_zero(b session_blocks) returns timestamptz
 language sql immutable set search_path = public as $$
@@ -92,6 +101,9 @@ language plpgsql set search_path = public as $$
 declare p planned_sessions; moved planned_sessions; new_end timestamptz; is_new boolean := false;
 begin
   p := cadence_own_block(uid, p_id);
+  if cadence_assumed_done(p) then
+    update planned_sessions set status = 'missed' where id = p.id returning * into p; -- they're redoing it, so it wasn't
+  end if;
   if p.status in ('started', 'caught_up') then
     raise exception 'That session has already started, so it can''t be moved.';
   end if;
@@ -117,8 +129,8 @@ begin
     limit 1;
     if not found then
       is_new := true;
-      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, remind, google_event_id, calendar_hold, plan)
-      values (uid, p.category_id, p_starts, new_end, p.label, p.remind, p.google_event_id, now() + interval '30 seconds',
+      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, remind, google_event_id, calendar_hold, redo_at, plan)
+      values (uid, p.category_id, p_starts, new_end, p.label, p.remind, p.google_event_id, now() + interval '30 seconds', p.redo_at,
         -- The same tasks, split afresh when it starts.
         coalesce((select jsonb_agg(i || '{"minutes": 0, "suggested": 0}') from jsonb_array_elements(p.plan) i), '[]'))
       returning * into moved;
@@ -140,6 +152,7 @@ declare p planned_sessions; s sessions; b session_blocks; room int; items jsonb;
 begin
   perform cadence_session_lock(uid);
   p := cadence_own_block(uid, p_id);
+  if cadence_assumed_done(p) then p.status := 'missed'; end if;
   if p.status in ('started', 'caught_up') then raise exception 'That session has already started.'; end if;
   if p.status = 'skipped' then raise exception 'That session was skipped. Move it to a new time first.'; end if;
   if p.status = 'missed' or p.ends_at <= now() then raise exception 'That session''s time is over. Move it to a new time first.'; end if;
@@ -210,6 +223,7 @@ declare p planned_sessions; why text := left(trim(coalesce(p_reason, '')), 200);
 begin
   p := cadence_own_block(uid, p_id);
   if why = '' then raise exception 'Give a reason for skipping it.'; end if;
+  if cadence_assumed_done(p) then p.status := 'missed'; end if;
   if p.status in ('started', 'caught_up') then raise exception 'That session has already started, so it can''t be skipped.'; end if;
   if p.status = 'skipped' then raise exception 'That session is already skipped.'; end if;
   if p.status = 'missed' and cadence_local_day(uid, p.starts_at) <> cadence_local_day(uid, now()) then
@@ -400,18 +414,22 @@ language sql volatile set search_path = public as $$
 $$;
 
 -- Makes the user's blocks from today to p_until match that calendar. p_events is everything in it for that time:
--- [{ id, title, starts_at, ends_at, category_id, planned_id }], where planned_id is the block Cadence made the event for.
+-- [{ id, title, starts_at, ends_at, category_id, planned_id, redo }], where planned_id is the block Cadence made the event
+-- for, and redo is whether its color says it didn't happen.
 --
---   new event                 a new block, unless it's already over
+--   new event                 a new block, unless it was over before today
 --   moved or renamed event    its block follows. Missed today and moved to later: it's planned again
 --   deleted event             its block goes, and so does any planned in Cadence alone
+--   colored as not done       its block is missed, without waiting for it to end. Color changed back: done, or planned if
+--                             there's still time
+--   over, in its normal color done. cadence_reminder_tick() does that when the block ends
 --
 -- What happened stays on record: a block that was started, one skipped with a reason, and anything before today. Moving
 -- the event of one of those (except a started one) plans a new block.
 create or replace function cadence_sync_calendar_as(uid uuid, p_calendar text, p_as_of timestamptz, p_until timestamptz, p_events jsonb, p_error text default null)
 returns void
 language plpgsql set search_path = public as $$
-declare today timestamptz; e record; p planned_sessions; moved boolean;
+declare today timestamptz; e record; p planned_sessions; moved boolean; assumed boolean; now_is text;
 begin
   perform pg_advisory_xact_lock(hashtext('cadence_calendar:' || uid));
   if p_error is not null then
@@ -426,8 +444,8 @@ begin
 
   for e in
     select x.id, left(coalesce(x.title, ''), 200) as title, x.starts_at, x.ends_at, x.planned_id,
-      (select c.id from categories c where c.id = x.category_id and c.user_id = uid) as category_id
-    from jsonb_to_recordset(p_events) as x(id text, title text, starts_at timestamptz, ends_at timestamptz, category_id uuid, planned_id uuid)
+      (select c.id from categories c where c.id = x.category_id and c.user_id = uid) as category_id, coalesce(x.redo, false) as redo
+    from jsonb_to_recordset(p_events) as x(id text, title text, starts_at timestamptz, ends_at timestamptz, category_id uuid, planned_id uuid, redo boolean)
     where x.id is not null and x.ends_at > x.starts_at
     order by x.starts_at
   loop
@@ -441,26 +459,40 @@ begin
         limit 1) returning * into p;
     end if;
     if p.id is not null then
+      assumed := cadence_assumed_done(p);
+      if assumed then p.status := 'missed'; end if; -- it can still turn out not to have happened
       continue when p.status in ('started', 'caught_up') or p.calendar_hold > p_as_of;
       moved := p.starts_at <> e.starts_at or p.ends_at <> e.ends_at;
       if moved and e.ends_at > now() and (p.status = 'skipped' or (p.status = 'missed' and p.starts_at < today)) then
-        update planned_sessions set google_event_id = null where id = p.id; -- and a new one is planned below
+        update planned_sessions set google_event_id = null, status = p.status where id = p.id; -- and a new one is planned below
       else
+        if p.status in ('planned', 'missed') then
+          now_is := case
+            when moved and e.ends_at > now() and (e.starts_at > now() or not e.redo) then 'planned' -- it has its new time, whatever its color
+            when e.redo and p.redo_at is null then 'missed'
+            when not e.redo and p.redo_at is not null and p.status = 'missed' then case when e.ends_at > now() then 'planned' else 'caught_up' end
+            when assumed then 'caught_up'
+            else p.status end;
+          update planned_sessions set status = now_is, redo_at = case when e.redo then coalesce(redo_at, now()) end
+          where id = p.id and (status <> now_is or (redo_at is not null) <> e.redo);
+        end if;
         update planned_sessions set starts_at = e.starts_at, ends_at = e.ends_at, label = e.title,
-          category_id = case when label = e.title then coalesce(category_id, e.category_id) else e.category_id end,
-          status = case when status = 'missed' and moved and e.ends_at > now() then 'planned' else status end
-        where id = p.id and (moved or label <> e.title or (category_id is null and e.category_id is not null));
+          category_id = case when label = e.title then coalesce(category_id, e.category_id) else e.category_id end
+        where id = p.id and (moved or label <> e.title or (category_id is null and e.category_id is not null))
+          and (starts_at >= today or e.ends_at > now());
         continue;
       end if;
     end if;
-    if e.ends_at > now() then
-      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, google_event_id)
-      values (uid, e.category_id, e.starts_at, e.ends_at, e.title, e.id);
+    if e.ends_at > now() or e.starts_at >= today then
+      -- A new block in that color that isn't over is one that was given its new time, or a copy: planned.
+      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, google_event_id, redo_at, status)
+      values (uid, e.category_id, e.starts_at, e.ends_at, e.title, e.id, case when e.redo then now() end,
+        case when e.ends_at > now() then 'planned' when e.redo then 'missed' else 'caught_up' end);
     end if;
   end loop;
 
   delete from planned_sessions b
-  where b.user_id = uid and b.status in ('planned', 'missed') and b.starts_at >= today and b.starts_at < p_until
+  where b.user_id = uid and (b.status in ('planned', 'missed') or cadence_assumed_done(b)) and b.starts_at >= today and b.starts_at < p_until
     and (b.calendar_hold is null or b.calendar_hold <= p_as_of)
     and case when b.google_event_id is null then b.created_at < p_as_of - interval '2 minutes' -- it may be getting its event now
              else not exists (select 1 from jsonb_array_elements(p_events) x where x->>'id' = b.google_event_id) end;
@@ -503,7 +535,7 @@ begin
     grant select, update on google_connections to service_role;
   end if;
   foreach f in array array[
-    'cadence_block_json(planned_sessions)', 'cadence_overlaps_json(planned_sessions)', 'cadence_week_ends(uuid)', 'cadence_half(interval)',
+    'cadence_block_json(planned_sessions)', 'cadence_assumed_done(planned_sessions)', 'cadence_overlaps_json(planned_sessions)', 'cadence_week_ends(uuid)', 'cadence_half(interval)',
     'cadence_local_day(uuid, timestamptz)', 'cadence_own_block(uuid, uuid)',
     'cadence_session_lock(uuid)', 'cadence_open_session(uuid)', 'cadence_block_zero(session_blocks)', 'cadence_uid()'
   ] loop

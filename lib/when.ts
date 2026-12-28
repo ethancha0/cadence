@@ -36,6 +36,9 @@ export type Command =
   | { do: "shorter" | "drop"; category?: Named }
   /** To-dos, not blocks: a new due date ("YYYY-MM-DD"), ticked off, or only `reason` kept as a note. From understand.ts. */
   | { do: "tasks"; tasks: { id: string; title: string; category_id: string }[]; day?: string; done?: boolean; reason?: string }
+  /** Sets time aside for to-dos: a new block at `at`, or a `block` that's already there. From understand.ts. */
+  | { do: "timeblock"; tasks: { id: string; title: string; category_id: string }[]; at: Date; minutes?: number }
+  | { do: "timeblock"; tasks: { id: string; title: string; category_id: string }[]; block: string }
   | { do: "pause"; days: number }
   | { do: "same" | "today" | "resume" | "help" | "ignore" };
 

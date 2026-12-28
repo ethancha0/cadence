@@ -46,7 +46,7 @@ export default function PrivacyPage() {
           <p>Cadence uses these services to work, and shares only what each one needs:</p>
           <ul>
             <li>Supabase stores the data, and Vercel runs the website.</li>
-            <li>Sendblue delivers texts, which can include your schedule and its event titles.</li>
+            <li>Sendblue delivers texts, which can include your schedule, its event titles and your task names.</li>
             <li>
               Anthropic&apos;s Claude reads texts that Cadence can&apos;t work out by itself, along with the schedule and tasks needed to answer, and anything you add
               with quick capture.

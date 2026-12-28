@@ -3,12 +3,13 @@
 // by the user the phone number belongs to. No npm: imports, so `node --test` can load it.
 //
 // They pass through a shared number, so a reply about a block names its category, not its label, unless it has no category.
-// Tasks are named only when the text was about tasks. Written like a friend texting: lowercase, no full stop at the end, plain characters.
+// Tasks are named only in answers: about tasks, or what today has. Written like a friend texting: lowercase, no full stop at the end, plain characters.
 import type { PlannedSession } from "../../../lib/types.ts";
 import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayDate, sayRange, SKIP_REASONS, unclear } from "../../../lib/when.ts";
 import { syncBlocks } from "./calendar-sync.ts";
-import { createEvent, type Creds, GCalError, updateEvent } from "./gcal.ts";
+import { clearColor, createEvent, type Creds, GCalError, updateEvent } from "./gcal.ts";
 import { loadPlanning, startBlocks } from "./plan.ts";
+import { blockFor } from "./task-match.ts";
 import { type Ask, commandsFrom, type Facts, plainAnswer, promptFor, sinceMonday, SYSTEM } from "./understand.ts";
 
 // The supabase-js client, typed loosely so this file needs no npm: import.
@@ -73,8 +74,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const [settings, categories, texts] = await Promise.all([
     must<{ timezone: string; day_start: string; wind_down: string }[]>(own("day_settings", "timezone, day_start, wind_down")),
     must<Facts["categories"]>(own("categories", "id, name, weekly_goal_minutes").eq("archived", false).order("position", { ascending: true })),
-    must<{ kind: string; planned_id: string | null; session_id: string | null }[]>(
-      own("text_messages", "kind, planned_id, session_id").eq("direction", "out").in("status", ["sending", "sent"])
+    must<{ kind: string; body: string; planned_id: string | null; session_id: string | null }[]>(
+      own("text_messages", "kind, body, planned_id, session_id").eq("direction", "out").in("status", ["sending", "sent"])
         .gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString()).order("created_at", { ascending: false }).limit(30),
     ),
   ]);
@@ -90,8 +91,9 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
 
   // ---------- which block ----------
 
-  const COLS = "id, category_id, label, status, starts_at, ends_at, plan, google_event_id";
+  const COLS = "id, category_id, label, status, starts_at, ends_at, plan, google_event_id, session_id";
   type Row = PlannedSession & { google_event_id: string | null };
+  const untimed = (b: Row) => b.status === "caught_up" && !b.session_id;
   const lastTexted = async (): Promise<Row | undefined> => {
     const id = texts.find((t) => t.planned_id)?.planned_id;
     return id ? byId(id) : undefined;
@@ -99,12 +101,13 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const byId = async (id: string): Promise<Row | undefined> => (await must<Row[]>(own("planned_sessions", COLS).eq("id", id)))[0];
   /**
    * The block a reply is about: the last one texted about, or for a named category its running or next block, else its
-   * last one missed or skipped today. `open` only takes one that's still planned.
+   * last one missed or skipped today. `open` only takes one that's still planned. `orDone` also takes one that only counts
+   * as done because of its color.
    */
-  const findBlock = async (category: Named | undefined, open: boolean): Promise<Row | undefined> => {
+  const findBlock = async (category: Named | undefined, open: boolean, orDone = false): Promise<Row | undefined> => {
     const last = await lastTexted();
     if (!category && last && (!open || last.status === "planned")) return last;
-    const fits = (b: Row) => b.status === "planned" || (!open && (b.status === "missed" || b.status === "skipped"));
+    const fits = (b: Row) => b.status === "planned" || (!open && (b.status === "missed" || b.status === "skipped")) || (orDone && untimed(b));
     if (category && last?.category_id === category.id && fits(last)) return last;
     const near = (await must<Row[]>(
       own("planned_sessions", COLS).gt("ends_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 7).toISOString())
@@ -120,6 +123,57 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const none = (category: Named | undefined, example: string): Answer => ({
     body: category ? `don't see a ${category.name} block to change. say ${category.name.toLowerCase()} 4pm and i'll plan one` : `which block? say like ${example}, or today to see what you've got`,
   });
+
+  type TaskRow = Facts["tasks"][number];
+  const titleOf = (t: { title: string }) => t.title.replace(/\s+/g, " ").trim().slice(0, 80);
+  const listed = (names: string[]) => (names.length < 3 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+  /** Open tasks by due date, up to `day`. An archived category's don't show on the Tasks page either. */
+  const tasksDue = async (day: string) =>
+    (await must<TaskRow[]>(own("tasks", "id, category_id, title, due_date").is("done_at", null).lte("due_date", day).order("due_date", { ascending: true }).order("created_at", { ascending: true }).limit(1000)))
+      .filter((t) => categories.some((c) => c.id === t.category_id));
+  /**
+   * Today's tasks for the "today" list, and a question about the ones with no time set aside. It comes last, as a text
+   * that ends in a question is what sends the reply to Claude (below).
+   */
+  const tasksToday = async (blocks: Row[], redo: Row[], blockName: (b: Row) => string): Promise<string> => {
+    const day = localDate(tz, now);
+    const all = await tasksDue(day);
+    const due = all.filter((t) => t.due_date === day);
+    const late = all.length - due.length;
+    const more = late ? `${late} past due` : "";
+    const dayOf = (b: Row) => localDate(tz, new Date(b.starts_at));
+    const again = listed(redo.map((b) => `${blockName(b)}${dayOf(b) === day ? "" : ` from ${sayDate(dayOf(b), day)}`}`));
+    const redoing = redo.length ? `you marked ${again} to reschedule` : "";
+    const redoQuestion = redoing && `${redoing}${ask ? `. when do you wanna do ${redo.length > 1 ? "them" : "it"}?` : ""}`;
+    if (!due.length) return `no tasks due today${more && `, ${more}`}${redoing && `\n\n${redoQuestion}`}`;
+
+    const where = due.map((task) => ({ task, match: blockFor(task, blocks) }));
+    const slot = (b: Row) => `${sayClock(tz, new Date(b.starts_at))} ${blockName(b)}`;
+    const MOST = 10;
+    const lines = where.slice(0, MOST).map(({ task, match }) => `- ${titleOf(task)}${match?.sure ? ` (${slot(match.block)})` : ""}`);
+    if (due.length > MOST) lines.push(`- and ${due.length - MOST} more`);
+    const list = [`due today${more && ` (plus ${more})`}:`, ...lines].join("\n");
+
+    const named = (tasks: TaskRow[]) => listed(tasks.length > 5 ? [...tasks.slice(0, 4).map(titleOf), `${tasks.length - 4} more`] : tasks.map(titleOf));
+    const maybe = new Map<Row, TaskRow[]>();
+    for (const { task, match } of where) if (match && !match.sure) maybe.set(match.block, [...(maybe.get(match.block) ?? []), task]);
+    const none = where.filter((w) => !w.match).map((w) => w.task);
+    const unplanned = none.length ? `${named(none)} ${none.length > 1 ? "aren't" : "isn't"} ${blockCalendar ? "on your calendar" : "planned"} yet` : "";
+    if (!ask) return list + [unplanned, redoQuestion].filter(Boolean).map((s) => `\n\n${s}`).join(""); // the answer to a question needs Claude
+    const questions = [...maybe].map(([b, tasks]) => `${tasks.length > 1 ? "are" : "is"} ${named(tasks)} what your ${slot(b)} is for?`);
+    if (unplanned) questions.push(`${unplanned}. when do you wanna do ${none.length > 1 ? "them" : "it"}?`);
+    if (redoing) questions.push(redoQuestion);
+    return list + (questions.length ? `\n\n${questions.join(" ")}` : "");
+  };
+
+  /** Missed blocks of the past week whose color in Google Calendar says they need a new time. One that got it is a new block, or planned again. */
+  const toRedo = async (): Promise<Row[]> => {
+    const { data, error } = await own("planned_sessions", COLS).eq("status", "missed").not("redo_at", "is", null).not("google_event_id", "is", null)
+      .gte("starts_at", dayBegins(tz, now, -7).toISOString()).order("starts_at", { ascending: true });
+    if (error?.code === "42703") return []; // the SQL from before this existed
+    if (error) throw new Error(error.message);
+    return data;
+  };
 
   // ---------- actions ----------
 
@@ -150,10 +204,15 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   };
 
   const move = async (b: Pick<Row, "id">, at: Date, minutes?: number): Promise<Answer> => {
+    const colored = (await toRedo()).some((x) => x.id === b.id);
     const r = await must<{ block: Block; new_block: boolean; overlaps: Block[] }>(
       db.rpc("cadence_move_session_as", { uid, p_id: b.id, p_starts: at.toISOString(), p_ends: minutes ? new Date(at.getTime() + minutes * 6e4).toISOString() : null }),
     );
     const google = await syncGoogle([r.block]);
+    // It has its new time, so it's no longer one that didn't happen. If this fails it's planned all the same.
+    if (colored && !google && r.block.google_event_id && blockCalendar) {
+      await clearColor(db, creds, r.block.google_event_id, f, uid, blockCalendar).catch((e) => console.error("Couldn't clear an event's color", e instanceof GCalError ? e.code : e));
+    }
     return { body: `${r.new_block ? "ok, planned" : "moved"} ${nameOf(r.block)} ${r.new_block ? "for" : "to"} ${range(r.block)}${overlapNote(r.overlaps)}${google}`, planned: r.block.id };
   };
 
@@ -190,7 +249,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
 
       case "skip": {
         let { category, reason } = c;
-        let b = c.block ? await byId(c.block) : await findBlock(category, false);
+        let b = c.block ? await byId(c.block) : await findBlock(category, false, true);
         if (!b && category && c.rest) {
           // "skip work ran late", with no Work block: it was a reason all along.
           b = await findBlock(undefined, false);
@@ -198,7 +257,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         }
         if (!b) return none(category, "skip bass");
         const name = categories.find((x) => x.id === b.category_id)?.name ?? (b.label.trim().slice(0, 40) || "it");
-        if (!reason && b.status !== "started" && b.status !== "caught_up" && b.status !== "skipped") {
+        if (!reason && b.status !== "started" && (b.status !== "caught_up" || untimed(b)) && b.status !== "skipped") {
           return { body: `why skip ${name}? ${SKIP_REASONS.map((r, i) => `${i + 1} ${r.toLowerCase()}`).join(", ")}, or just tell me`, kind: "ask_reason", planned: b.id };
         }
         // Already started or skipped: the function says so, whatever the reason.
@@ -235,18 +294,22 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
       }
 
       case "today": {
-        const blocks = await must<(Row & { session_id: string | null })[]>(
-          own("planned_sessions", `${COLS}, session_id`).gte("starts_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 1).toISOString())
+        const blocks = await must<Row[]>(
+          own("planned_sessions", COLS).gte("starts_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 1).toISOString())
             .order("starts_at", { ascending: true }),
         );
-        if (!blocks.length) return { body: `nothing ${blockCalendar ? "on your calendar" : "planned"} today. say same to copy your last planned day, or something like bass 4pm${stale}` };
         const running = await must<{ id: string }[]>(own("sessions", "id").is("ended_at", null));
-        const status = (b: Row & { session_id: string | null }) =>
+        const redo = await toRedo();
+        const status = (b: Row) =>
+          redo.some((x) => x.id === b.id) ? "needs a new time" :
           b.status === "started" ? (running.some((s) => s.id === b.session_id) ? "running" : "done")
           : b.status === "caught_up" ? "done"
           : b.status === "planned" && Date.parse(b.starts_at) <= now.getTime() ? "now, not started" : b.status;
         const all = new Map((await must<Named[]>(own("categories", "id, name"))).map((x) => [x.id, x.name]));
-        return { body: ["here's today:", ...blocks.map((b) => `${range(b)} ${nameOf({ category: all.get(b.category_id ?? "") ?? null, label: b.label })}: ${status(b)}`)].join("\n") + stale };
+        const blockName = (b: Row) => nameOf({ category: all.get(b.category_id ?? "") ?? null, label: b.label });
+        const schedule = blocks.length ? ["here's today:", ...blocks.map((b) => `${range(b)} ${blockName(b)}: ${status(b)}`)].join("\n")
+          : `nothing ${blockCalendar ? "on your calendar" : "planned"} today. say same to copy your last planned day, or something like bass 4pm`;
+        return { body: `${schedule}${stale}\n\n${await tasksToday(blocks, redo, blockName)}` };
       }
 
       case "same": {
@@ -332,6 +395,37 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         return { body: `${kept ? "got it, wrote that down" : "got it, but i couldn't save that"}. want me to move ${many ? `those ${tasks.length}` : names(tasks)} to another day?` };
       }
 
+      case "timeblock": {
+        // Only what's still open: one could have been ticked off in the app a moment ago.
+        const still = await must<{ id: string }[]>(own("tasks", "id").in("id", c.tasks.map((t) => t.id)).is("done_at", null));
+        const tasks = c.tasks.filter((t) => still.some((r) => r.id === t.id));
+        if (!tasks.length) return { body: "looks like that's already done" };
+        const names = listed(tasks.map(titleOf));
+        // 0 minutes: split when the block starts, as for a block moved to a new day.
+        const items = tasks.map((t) => ({ task_id: t.id, task_title: t.title, category_id: t.category_id, minutes: 0, suggested: 0 }));
+        const save = (b: Row, extra: { label?: string } = {}) => {
+          const plan = [...b.plan, ...items.filter((i) => !b.plan.some((x) => x.task_id === i.task_id))];
+          return must(db.from("planned_sessions").update({ ...extra, plan }).eq("id", b.id).eq("user_id", uid).select("id"));
+        };
+        if ("block" in c) {
+          const b = await byId(c.block);
+          if (!b || b.status === "missed" || b.status === "skipped") return { body: `that block didn't happen, so send me a new time for ${names}` };
+          if (b.status === "planned") await save(b); // once it has started, its tasks are set
+          const category = categories.find((x) => x.id === b.category_id)?.name ?? null;
+          return { body: `got it, ${names} ${tasks.length > 1 ? "go" : "goes"} with ${nameOf({ category, label: b.label })} at ${sayClock(tz, new Date(b.starts_at))}`, planned: b.id };
+        }
+        let r = await must<{ block: Block; overlaps: Block[] }>(db.rpc("cadence_add_session_as", { uid, p_category: tasks[0].category_id, p_starts: c.at.toISOString() }));
+        const made = (await byId(r.block.id))!;
+        const fresh = !made.google_event_id && !made.label && !made.plan.length; // else that category already had a block right then
+        const label = tasks.map(titleOf).join(", ").slice(0, 200);
+        await save(made, fresh ? { label } : {});
+        if (c.minutes && Date.parse(r.block.ends_at) - Date.parse(r.block.starts_at) !== c.minutes * 6e4) {
+          r = await must(db.rpc("cadence_move_session_as", { uid, p_id: made.id, p_starts: c.at.toISOString(), p_ends: new Date(c.at.getTime() + c.minutes * 6e4).toISOString() }));
+        }
+        const google = await syncGoogle([{ ...r.block, label: fresh ? label : made.label }]);
+        return { body: `ok, blocked ${range(r.block)} for ${names}${overlapNote(r.overlaps)}${google}`, planned: r.block.id };
+      }
+
       case "pause": {
         const back = dayBegins(tz, now, c.days);
         await must(db.from("day_settings").update({ texts_paused_until: localDate(tz, now, c.days) }).eq("user_id", uid).select("user_id"));
@@ -359,9 +453,9 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   // ---------- what the parser couldn't read ----------
 
   const facts = async (): Promise<Facts> => {
-    const [blocks, logged, running, tasks, recent] = await Promise.all([
+    const [blocks, logged, running, tasks, recent, redo] = await Promise.all([
       must<Facts["blocks"]>(
-        own("planned_sessions", "id, category_id, label, status, starts_at, ends_at, session_id").gte("starts_at", dayBegins(tz, now, -7).toISOString())
+        own("planned_sessions", "id, category_id, label, status, starts_at, ends_at, session_id, plan").gte("starts_at", dayBegins(tz, now, -7).toISOString())
           .lt("starts_at", dayBegins(tz, now, 8).toISOString()).order("starts_at", { ascending: true }).limit(150),
       ),
       must<Facts["logged"]>(
@@ -374,8 +468,9 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
         own("text_messages", "direction, body").in("status", ["sending", "sent", "processed"]).gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString())
           .order("created_at", { ascending: false }).limit(8),
       ),
+      toRedo(),
     ]);
-    return { now, hours, calendar, categories, blocks, logged, running: running[0] ?? null,
+    return { now, hours, calendar, categories, blocks: blocks.map((b) => ({ ...b, redo: redo.some((x) => x.id === b.id) })), logged, running: running[0] ?? null,
       // An archived category's tasks don't show on the Tasks page either.
       tasks: tasks.filter((t) => categories.some((c) => c.id === t.category_id)), texts: recent.reverse(), about: texts.find((t) => t.planned_id)?.planned_id ?? null };
   };
@@ -402,6 +497,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const aboutTasks = cmd.do === "done" && texts[0]?.kind === "recap" && !(await must<unknown[]>(own("sessions", "id").is("ended_at", null).limit(1))).length;
   // "what do i have left today" and "what did i do today" ask for more than the list.
   const aboutToday = cmd.do === "today" && /\b(?:left|remaining|still|next|did|done|finished|missed)\b/i.test(m.body);
-  if (ask && (unclear(cmd) || aboutTasks || aboutToday) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
+  // Cadence just asked something, so a time or a number answers that. Without this, "4pm" would move the last block.
+  const answers = texts[0]?.kind === "reply" && texts[0].body.trimEnd().endsWith("?") && ["move", "later", "minutes", "plan"].includes(cmd.do);
+  if (ask && (unclear(cmd) || aboutTasks || aboutToday || answers) && !/^\s*(?:help|\?)?\s*$/i.test(m.body)) return readByClaude(ask);
   return attempt(cmd);
 }

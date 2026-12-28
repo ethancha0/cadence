@@ -43,7 +43,7 @@ export function PlannedLanding({ children }: { children: (p: PlannedSession, now
     status === "started"
       ? `Already started${session ? ` at ${clockTime(session.started_at)}` : ""}`
       : status === "caught_up"
-        ? `Already logged${session ? `, from ${clockTime(session.started_at)}` : ""}`
+        ? (p.session_id ? `Already logged${session ? `, from ${clockTime(session.started_at)}` : ""}` : "Counted as done")
         : status === "skipped"
           ? `Skipped${p.skip_reason ? `: ${p.skip_reason}` : ""}`
           : "This window has ended";

@@ -10,7 +10,13 @@ import { type Creds, GCalError, listEvents, type TimedEvent } from "./gcal.ts";
 type Db = { from(table: string): any; rpc(fn: string, args: Record<string, unknown>): any };
 
 const DAYS_AHEAD = 14; // replies look at most 8 days ahead
-const HOURS_BACK = 26; // all of today, on any day of the year
+const HOURS_BACK = 7 * 24 + 2; // a week, so a block can still be colored as not done a few days later
+
+/**
+ * The colors that mean "didn't do it, needs a new time": the reddish ones. Flamingo (4), Tomato (11) and Google's newer
+ * colors, such as Radicchio and Cherry Blossom, which can't be told apart here. Any other color is like the normal one.
+ */
+const REDO_COLORS = new Set(["4", "11", "label"]);
 
 const wordsOf = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const contains = (words: string[], part: string[]) => words.findIndex((_, i) => part.every((w, k) => words[i + k] === w));
@@ -64,6 +70,7 @@ async function syncOne(db: Db, creds: Creds, d: { user_id: string; calendar: str
     uid: d.user_id, p_calendar: d.calendar, p_as_of: d.as_of, p_until: until.toISOString(), p_error: failed,
     p_events: events.map((e) => ({
       id: e.id, title: e.title, starts_at: e.starts_at, ends_at: e.ends_at, category_id: eventCategory(e.title, categories, earlier),
+      redo: REDO_COLORS.has(e.color ?? ""),
       planned_id: /^planned_session:([0-9a-f-]{36})$/.exec(e.source ?? "")?.[1] ?? null,
     })),
   });

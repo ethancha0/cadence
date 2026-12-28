@@ -122,7 +122,7 @@ The check-in says how today's blocks went, then names every open task due today 
 | `SKIP too tired` | Skips it with that reason. `SKIP` alone asks why |
 | `DONE` | Finishes the running session |
 | `20`, after a session ends | Lowers the minutes logged. `bass 20 min` names which session |
-| `TODAY` | Lists today's blocks |
+| `TODAY` | Lists today's blocks and the tasks due today. A block left its normal color in Google Calendar counts as done once it's over (no minutes are logged). One colored Flamingo, Tomato or any of Google's newer colors, like Radicchio, didn't happen, and it asks for a new time. If a task has no time set aside, it asks when you want to do it, or whether one of the blocks is for it. Answer with a time and it's added as a block (needs `ANTHROPIC_API_KEY`) |
 | `SAME`, or `bass 8:30, leetcode 2` | Copies your last planned day, or plans one block each, as long as that category's last one. They're added to Google Calendar if your timeblocks come from there |
 | `SHORTER`, `DROP` | Halves, or skips, that category's blocks for the rest of the week |
 | `PAUSE`, `PAUSE 5 days`, `RESUME` | Stops texts for the rest of today or that many days, or turns them back on |

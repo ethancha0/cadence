@@ -48,6 +48,8 @@ alter table day_settings
   add column if not exists block_calendar_synced_at timestamptz,
   add column if not exists block_calendar_error text;
 alter table planned_sessions add column if not exists callout_sent_at timestamptz;
+alter table planned_sessions add column if not exists redo_at timestamptz; -- see session-actions.sql, like the next one
+alter table planned_sessions add column if not exists google_event_id text;
 
 -- Texts out (the send queue) and in (dedupe, and what a reply refers to).
 create table if not exists text_messages (
@@ -265,6 +267,10 @@ begin
   end || case when t.minutes > 0 then ', ' || cadence_len(t.minutes) else '' end
       || case when t.done = t.planned and t.planned > 0 then ', nice' else '' end
       || case when t.ahead > 0 then ', ' || t.ahead || ' still to go' else '' end;
+  if exists (select 1 from planned_sessions p where p.user_id = s.user_id and p.status = 'caught_up' and p.session_id is null and p.google_event_id is not null
+               and (p.starts_at at time zone cadence_tz(s.timezone))::date = (now() at time zone cadence_tz(s.timezone))::date) then
+    msg := msg || '. i''m counting whatever you didn''t color red as done, so tell me if one didn''t happen';
+  end if;
   if cardinality(missed) = 1 then
     msg := msg || '. ' || missed[1] || ' didn''t happen, send me a time if you wanna do it tmr, or say skip and why';
   elsif cardinality(missed) > 1 then
@@ -479,25 +485,31 @@ begin
   update planned_sessions p set status = 'started', session_id = pick.session_id
   from pick where p.id = pick.planned_id;
 
-  -- 2. Mark missed. start_sent_at is what the miss count goes by, so it's kept only if a text about this block
+  -- 2. Mark missed. A block from Google Calendar that kept its normal color counts as done instead, with no minutes logged:
+  --    a reddish color is how the user says one didn't happen (redo_at, in session-actions.sql). start_sent_at is what the miss count goes by, so it's kept only if a text about this block
   --    really went out, and cleared while texts are paused.
   with missed as (
-    update planned_sessions p set status = 'missed',
+    update planned_sessions p set
+      status = case when p.google_event_id is not null and p.redo_at is null
+                      and exists (select 1 from day_settings s where s.user_id = p.user_id and s.block_calendar is not null) then 'caught_up' else 'missed' end,
       start_sent_at = case
         when exists (select 1 from day_settings s where s.user_id = p.user_id and cadence_texts_paused(s)) then null
         when exists (select 1 from text_messages m where m.planned_id = p.id and m.kind in ('start', 'nudge')
                        and m.status = 'sent' and m.created_at >= p.starts_at) then p.start_sent_at
       end
     where p.status = 'planned' and p.ends_at < now()
-    returning p.id
-  ) select array_agg(id) into newly_missed from missed;
+    returning p.id, p.status
+  ) select array_agg(id) filter (where status = 'missed') into newly_missed from missed;
 
-  -- 3. Call out the 2nd, 4th, 6th… miss in a row, once per category, only right after the block ends.
+  -- 3. Call out the 2nd, 4th, 6th… miss in a row, once per category, only right after the block ends or gets
+  --    its color.
   for r in
     select distinct on (p.user_id, p.category_id) p as block, s as settings, cadence_miss_streak(p.user_id, p.category_id) as misses
     from planned_sessions p join day_settings s on s.user_id = p.user_id
-    where p.id = any(newly_missed) and p.category_id is not null and p.start_sent_at is not null
-      and p.ends_at > now() - interval '10 minutes'
+    where (p.id = any(newly_missed) or (p.status = 'missed' and p.redo_at > now() - interval '10 minutes' and p.callout_sent_at is null
+        and not exists (select 1 from planned_sessions c where c.user_id = p.user_id and c.category_id = p.category_id and c.callout_sent_at > now() - interval '1 hour')))
+      and p.category_id is not null and p.start_sent_at is not null
+      and greatest(p.ends_at, p.redo_at) > now() - interval '10 minutes'
       and s.phone_e164 is not null and s.remind_callout and not cadence_texts_paused(s)
     order by p.user_id, p.category_id, p.starts_at desc
   loop

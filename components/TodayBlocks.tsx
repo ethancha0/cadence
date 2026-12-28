@@ -23,6 +23,8 @@ export function TodayBlocks() {
       </div>
       {today.map((p) => {
         const status = displayStatus(p, new Date(now));
+        // Over in its normal color: done, though not timed. The reminder job marks it within a minute.
+        const done = !p.session_id && (p.status === "caught_up" || (p.status === "planned" && status === "missed"));
         return (
           <div key={p.id} style={{ display: "flex", alignItems: "baseline", gap: "var(--space-3)", padding: "var(--space-2) 0", borderBottom: "1px solid var(--color-divider)" }}>
             <span className="text-muted small tnum" style={{ flex: "0 0 150px" }}>
@@ -31,7 +33,7 @@ export function TodayBlocks() {
             <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {p.label || (p.category_id ? catName(p.category_id) : "Time block")}
             </span>
-            {status === "planned" ? <Link href={`/session/start?planned=${p.id}`}>{STATUS.planned}</Link> : <span className="text-muted small">{STATUS[status]}</span>}
+            {status === "planned" ? <Link href={`/session/start?planned=${p.id}`}>{STATUS.planned}</Link> : <span className="text-muted small">{done ? "Done" : STATUS[status]}</span>}
           </div>
         );
       })}

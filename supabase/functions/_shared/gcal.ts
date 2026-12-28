@@ -117,6 +117,11 @@ export interface TimedEvent {
   ends_at: string;
   /** What Cadence wrote in NewEvent.source, for an event it made. */
   source: string | null;
+  /**
+   * The event's own color. "1" to "11": one of Google's first colors. "label": a newer one, such as Radicchio. Which one is
+   * in the calendar's settings, which this grant can't read. null: the calendar's color.
+   */
+  color: string | null;
 }
 
 /** Every timed event of one calendar that overlaps [from, to), recurring ones expanded, each with its own id. */
@@ -127,7 +132,7 @@ export async function listEvents(db: Db, creds: Creds, calendarId: string, from:
   do {
     const params = new URLSearchParams({
       timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: "true", maxResults: "2500",
-      fields: "items(id,summary,status,start,end,extendedProperties/private/cadence),nextPageToken", ...(pageToken && { pageToken }),
+      fields: "items(id,summary,status,colorId,eventLabelId,start,end,extendedProperties/private/cadence),nextPageToken", ...(pageToken && { pageToken }),
     });
     const res = await f(`${API}/calendars/${encodeURIComponent(calendarId)}/events?${params}`, {
       method: "GET", headers: { Authorization: `Bearer ${tok}` }, signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -135,14 +140,14 @@ export async function listEvents(db: Db, creds: Creds, calendarId: string, from:
     if (res.status === 404) throw new GCalError("The calendar your blocks come from is no longer in your Google account. Pick another in Cadence's Settings.", "gone");
     if (!res.ok) throw await refusal(res);
     const page = (await res.json()) as {
-      items?: { id: string; summary?: string; status?: string; start?: { dateTime?: string }; end?: { dateTime?: string }; extendedProperties?: { private?: { cadence?: string } } }[];
+      items?: { id: string; summary?: string; status?: string; colorId?: string; eventLabelId?: string; start?: { dateTime?: string }; end?: { dateTime?: string }; extendedProperties?: { private?: { cadence?: string } } }[];
       nextPageToken?: string;
     };
     // An answer without a list isn't an empty calendar.
     if (!Array.isArray(page.items)) throw new GCalError("Google sent an answer Cadence couldn't read.");
     for (const e of page.items) {
       if (e.status === "cancelled" || !e.start?.dateTime || !e.end?.dateTime) continue; // all-day events have a date instead
-      out.push({ id: e.id, title: (e.summary ?? "").trim(), starts_at: e.start.dateTime, ends_at: e.end.dateTime, source: e.extendedProperties?.private?.cadence ?? null });
+      out.push({ id: e.id, title: (e.summary ?? "").trim(), starts_at: e.start.dateTime, ends_at: e.end.dateTime, source: e.extendedProperties?.private?.cadence ?? null, color: e.colorId ?? (e.eventLabelId ? "label" : null) });
     }
     pageToken = page.nextPageToken ?? "";
   } while (pageToken);
@@ -161,6 +166,18 @@ export async function createEvent(db: Db, creds: Creds, e: NewEvent, f: Fetch = 
   if (!res.ok) throw await refusal(res);
   const out = (await res.json()) as { id: string; htmlLink?: string };
   return { id: out.id, link: out.htmlLink ?? null };
+}
+
+/** Gives an event its calendar's normal color back. */
+export async function clearColor(db: Db, creds: Creds, eventId: string, f: Fetch, userId: string, calendarId: string): Promise<void> {
+  const tok = await accessToken(db, creds, await connection(db, userId), f);
+  const res = await f(`${API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}?eventLabelVersion=1&fields=id`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ eventLabelId: "" }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (!res.ok) throw await refusal(res);
 }
 
 /** Moves an event to a new time, one date only if it repeats. Its title, description and anything the user changed stay. */
