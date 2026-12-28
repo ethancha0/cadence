@@ -3,8 +3,10 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { type CSSProperties, useEffect, useState } from "react";
 import { CAL_COLOR_LABEL, CAL_COLORS, isGoogleIcalUrl, maskIcalUrl } from "@/lib/calendar";
+import { clockTime } from "@/lib/day";
 import { DEMO_CALENDARS } from "@/lib/demo-calendar";
 import { useStore } from "@/lib/store";
+import { createClient } from "@/lib/supabase/client";
 import type { CalColor, CalendarFeed } from "@/lib/types";
 import { useGoogleCalendar } from "@/lib/useGoogleCalendar";
 
@@ -23,7 +25,7 @@ export function ColorPick({ name, value, onChange }: { name: string; value: CalC
 
 /** What /api/google/callback reports back in ?google=. */
 const CONNECT_RESULT: Record<string, { text: string; bad?: boolean }> = {
-  connected: { text: "Google Calendar is connected. Every calendar in the account now shows on the Week page." },
+  connected: { text: "Google Calendar is connected. Choose below which one your timeblocks come from." },
   denied: { text: "Google Calendar wasn't connected: the request was cancelled on Google's screen.", bad: true },
   scopes: { text: "Cadence needs both permissions Google asks for, your list of calendars and their events. Connect again and leave both ticked.", bad: true },
   expired: { text: "That sign-in took too long or was started in another tab. Try again.", bad: true },
@@ -36,6 +38,76 @@ const CONNECT_RESULT: Record<string, { text: string; bad?: boolean }> = {
   unconfigured: { text: "Google sign-in isn't set up yet: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are missing on the server (see the README).", bad: true },
   error: { text: "Google Calendar couldn't be connected. Try again; the server log has the details.", bad: true },
 };
+
+interface BlockSync {
+  block_calendar_synced_at: string | null;
+  block_calendar_error: string | null;
+}
+
+/** Which Google calendar timeblocks come from, and whether that's working. */
+function BlockCalendar({ calendars }: { calendars: CalendarFeed[] }) {
+  const { blockCalendar, setBlockCalendar } = useStore();
+  const [sync, setSync] = useState<BlockSync | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!blockCalendar) return;
+    const load = async () => {
+      const { data } = await createClient().from("day_settings").select("block_calendar_synced_at, block_calendar_error").maybeSingle();
+      setSync(data as BlockSync | null);
+    };
+    // Again every 15 s, so the first reading and new errors show.
+    const first = setTimeout(() => void load(), 0);
+    const iv = setInterval(() => void load(), 15_000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(iv);
+    };
+  }, [blockCalendar]);
+
+  const pick = async (id: string | null) => {
+    setBusy(true);
+    setProblem(null);
+    setSync(null);
+    try {
+      await setBlockCalendar(id);
+    } catch (e) {
+      const { code, message } = e as { code?: string; message?: string };
+      setProblem(code === "42703" || code === "PGRST204" ? "Run supabase/text-reminders.sql and supabase/session-actions.sql in the Supabase SQL editor first (see the README)." : (message ?? String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const synced = sync?.block_calendar_synced_at;
+  return (
+    <div className="field">
+      <label htmlFor="block-calendar">Timeblocks come from</label>
+      <select id="block-calendar" className="input" value={blockCalendar ?? ""} disabled={busy} onChange={(e) => void pick(e.target.value || null)}>
+        <option value="">Cadence&apos;s Week page</option>
+        {calendars.map((c) => (
+          <option key={c.google} value={c.google}>
+            {c.name}
+          </option>
+        ))}
+        {blockCalendar && !calendars.some((c) => c.google === blockCalendar) && <option value={blockCalendar}>A calendar no longer in this account</option>}
+      </select>
+      <span className="xsmall text-muted">
+        {blockCalendar
+          ? `Each event in it is a block for the category named in its title. Moves and deletions show up here and in your texts within a minute, and a change you text goes to Google. ${
+              synced ? `Last read at ${clockTime(synced)}.` : "The first reading takes up to a minute."
+            }`
+          : "Pick a calendar you only use for timeblocks, and Cadence follows it. Blocks planned in Cadence for today and the next two weeks are then replaced by what's in it."}
+      </span>
+      {(problem ?? sync?.block_calendar_error) && (
+        <span className="xsmall" style={{ color: "var(--color-accent-700)" }}>
+          {problem ?? sync?.block_calendar_error}
+        </span>
+      )}
+    </div>
+  );
+}
 
 /** Connect Google Calendar: every calendar in the account is imported, with an on/off switch and a colour each. */
 function GoogleCalendars({ feeds, save }: { feeds: CalendarFeed[]; save: (calendars: CalendarFeed[]) => void }) {
@@ -103,6 +175,7 @@ function GoogleCalendars({ feeds, save }: { feeds: CalendarFeed[]; save: (calend
           <p className="xsmall text-muted" style={{ margin: 0 }}>
             Connected before quick capture? Reconnect once so Cadence can add the events you confirm on the Tasks page.
           </p>
+          <BlockCalendar calendars={google} />
           {google.map((f) => (
             <div key={f.id} className="cal-feed" style={{ gridTemplateColumns: "minmax(0, 1fr)" }}>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
@@ -159,7 +232,7 @@ export function CalendarSettings() {
       <section>
         <h6>Calendars</h6>
         <p className="text-muted small">
-          Events from your calendars show in colour on the Week page. Cadence adds an event to your Google Calendar only when you confirm one from quick capture on the Tasks page, or when Claude plans a session or a timed task for you through the Claude connector. It never changes or deletes existing events.
+          Your timeblocks can come from a Google calendar. Events from the rest show in colour on the Week page. Cadence adds an event to your Google Calendar only when you confirm one from quick capture on the Tasks page, or when Claude plans a session or a timed task for you through the Claude connector. If you choose a calendar for timeblocks, a block you move by text or through Claude moves there too. It never deletes events.
         </p>
         {mode === "local" ? (
           <>
@@ -235,7 +308,7 @@ export function CalendarSettings() {
 
       <section>
         <h6>Your day</h6>
-        <p className="text-muted small">Used for automatic timeblocks, and to tell whether a time you text, like 4, is morning or afternoon. The Week page always shows a scrollable full day.</p>
+        <p className="text-muted small">Used for automatic timeblocks, and to tell whether a time you text, like 4, is morning or afternoon. </p>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-4)" }}>
           <div className="field">
             <label htmlFor="day-start">Day starts</label>

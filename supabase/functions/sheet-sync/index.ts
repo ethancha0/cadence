@@ -1,4 +1,4 @@
-// Edge Function: write Cadence's dirty days to the Tasks tab of the user's Google Sheet.
+// Edge Function: write Cadence's dirty days to the Tasks tab of the user's Google Sheet, and new texts to its Texts tab.
 //
 // Called by Postgres (pg_net, from the triggers and the cron retry in supabase/sheet-sync.sql) with the shared
 // secret in `x-cadence-secret`, never by browsers. Deploy with --no-verify-jwt; the secret is the check.
@@ -11,6 +11,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { accessToken, parseServiceAccount } from "../_shared/google-auth.ts";
 import { sameSecret, serviceKey } from "../_shared/server.ts";
 import { a1, type DaySummary, parseGoals, parseRows, placeRow, rowRequests } from "../_shared/sheet.ts";
+import { type LoggedText, writeTexts } from "../_shared/text-log.ts";
 
 const TAB = Deno.env.get("CADENCE_SHEET_TAB") ?? "Tasks";
 const GOALS = Deno.env.get("CADENCE_GOALS_RANGE") ?? "Goals!A2:A10";
@@ -71,6 +72,14 @@ async function writeDay(token: string, email: string, d: Due): Promise<{ row: nu
   return { row: place.row, note: `${place.how} row ${place.row}: ${s.status}` };
 }
 
+/** The Sheets API for one spreadsheet, as writeTexts() calls it. */
+const sheetCall = (token: string, email: string, sheetId: string) => async (path: string, body?: object) => {
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const res = await fetch(`${API}/${sheetId}${path}`, { headers, ...(body && { method: "POST", body: JSON.stringify(body) }) });
+  if (!res.ok) throw await sheetsError(res, sheetId, email);
+  return res.json();
+};
+
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response("POST only", { status: 405 });
   const secret = Deno.env.get("CADENCE_SYNC_SECRET");
@@ -84,6 +93,12 @@ Deno.serve(async (req) => {
   const log: string[] = [];
   let token: string | null = null;
   let email = "the service account";
+  const signIn = async () => {
+    if (token) return token;
+    const sa = parseServiceAccount(Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON"));
+    email = sa.client_email;
+    return (token = await accessToken(sa));
+  };
   try {
     for (let done = 0; done < MAX_DAYS; ) {
       const { data, error } = await db.rpc("cadence_sheet_next", { who, n: 10 });
@@ -93,12 +108,7 @@ Deno.serve(async (req) => {
       for (const d of due) {
         done++;
         try {
-          if (!token) {
-            const sa = parseServiceAccount(Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON"));
-            email = sa.client_email;
-            token = await accessToken(sa);
-          }
-          const r = await writeDay(token, email, d);
+          const r = await writeDay(await signIn(), email, d);
           log.push(`${d.day} ${d.goal}: ${r.note}`);
           await db.rpc("cadence_sheet_done", { who, uid: d.user_id, g: d.goal, d: d.day, version: d.version, written_row: r.row, status: d.summary.status });
         } catch (e) {
@@ -106,6 +116,25 @@ Deno.serve(async (req) => {
           log.push(`${d.day} ${d.goal}: failed: ${msg}`);
           await db.rpc("cadence_sheet_done", { who, uid: d.user_id, g: d.goal, d: d.day, version: d.version, error: msg });
         }
+      }
+    }
+    for (let batch = 0; batch < 10; batch++) {
+      const { data, error } = await db.rpc("cadence_text_log_next", { who, n: 200 });
+      if (error?.code === "PGRST202") break; // text-log.sql hasn't been run
+      if (error) throw error;
+      const texts = (data ?? []) as LoggedText[];
+      if (!texts.length) break;
+      const report = { who, uid: texts[0].user_id, ids: texts.map((t) => t.id) };
+      try {
+        const n = await writeTexts(sheetCall(await signIn(), email, texts[0].sheet_id), texts);
+        log.push(`texts: added ${n}`);
+        const { error: lost } = await db.rpc("cadence_text_log_done", report);
+        if (lost) throw lost;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String((e as { message?: string }).message ?? e);
+        log.push(`texts: failed: ${msg}`);
+        await db.rpc("cadence_text_log_done", { ...report, error: msg });
+        break;
       }
     }
   } catch (e) {

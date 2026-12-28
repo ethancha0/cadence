@@ -12,7 +12,10 @@
 -- Four more plan by text, and exist only as _as functions: add a block, copy the last planned day, and shorten or drop a
 -- category's blocks for the rest of the week.
 --
--- Those act for the signed-in user. Each wraps a version ending in _as that takes a user id, which only the service
+-- Two more keep planned_sessions in step with the Google calendar chosen in Settings, if there is one:
+-- cadence_calendar_due() says whose to read, and cadence_sync_calendar_as() applies what was read.
+--
+-- The first four act for the signed-in user. Each wraps a version ending in _as that takes a user id, which only the service
 -- role can call (for texting). The service role bypasses row-level security, so every _as function filters by that id.
 --
 -- A refusal is an exception whose message can be shown to the user as it is.
@@ -21,6 +24,8 @@ alter table sessions add column if not exists source text not null default 'app'
   check (source in ('app', 'claude', 'text'));
 -- Also in google.sql: a moved block takes its Google Calendar event along.
 alter table planned_sessions add column if not exists google_event_id text;
+-- Cadence just changed this block and is telling Google. Until then, a sync leaves it alone: it may have read the old time.
+alter table planned_sessions add column if not exists calendar_hold timestamptz;
 
 -- ---------- helpers ----------
 
@@ -96,9 +101,13 @@ begin
   if new_end - p_starts < interval '15 minutes' then raise exception 'A session needs at least 15 minutes.'; end if;
   if new_end - p_starts > interval '8 hours' then raise exception 'A session can be at most 8 hours.'; end if;
 
-  if p.status = 'planned' and p.ends_at > now() then
+  if (p.status = 'planned' and p.ends_at > now())
+    -- Missed earlier today and moved to later: the same block, as when it's dragged there in Google Calendar.
+    or (p.status in ('planned', 'missed') and p.google_event_id is not null and cadence_local_day(uid, p.starts_at) = cadence_local_day(uid, now())
+        and exists (select 1 from day_settings where user_id = uid and block_calendar is not null)) then
     -- The cadence_planned_moved trigger clears its reminders, so they go out again at the new time.
-    update planned_sessions set starts_at = p_starts, ends_at = new_end where id = p.id returning * into moved;
+    update planned_sessions set starts_at = p_starts, ends_at = new_end, status = 'planned', calendar_hold = now() + interval '30 seconds'
+    where id = p.id returning * into moved;
   else
     -- Missed or skipped (or over, and about to be marked missed): that stays on record, and a new block is planned.
     -- Asked twice, e.g. by a retry, it finds the block it made the first time.
@@ -108,8 +117,8 @@ begin
     limit 1;
     if not found then
       is_new := true;
-      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, remind, google_event_id, plan)
-      values (uid, p.category_id, p_starts, new_end, p.label, p.remind, p.google_event_id,
+      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, remind, google_event_id, calendar_hold, plan)
+      values (uid, p.category_id, p_starts, new_end, p.label, p.remind, p.google_event_id, now() + interval '30 seconds',
         -- The same tasks, split afresh when it starts.
         coalesce((select jsonb_agg(i || '{"minutes": 0, "suggested": 0}') from jsonb_array_elements(p.plan) i), '[]'))
       returning * into moved;
@@ -347,7 +356,8 @@ declare z text := cadence_tz((select timezone from day_settings where user_id = 
   new_start timestamptz;
 begin
   with cut as (
-    update planned_sessions set ends_at = starts_at + least(ends_at - starts_at, cadence_half(ends_at - starts_at))
+    update planned_sessions set ends_at = starts_at + least(ends_at - starts_at, cadence_half(ends_at - starts_at)),
+      calendar_hold = now() + interval '30 seconds'
     where user_id = uid and category_id = p_category and status = 'planned' and starts_at > now() and starts_at < cadence_week_ends(uid)
     returning id
   ) select array_agg(id) into ids from cut;
@@ -378,6 +388,84 @@ language sql volatile set search_path = public as $$
   ) select jsonb_build_object('dropped', count(*)) from gone
 $$;
 
+-- ---------- blocks from Google Calendar ----------
+
+-- Whose calendar to read now: everyone's that is due, or just p_user's. `as_of` goes back to cadence_sync_calendar_as().
+create or replace function cadence_calendar_due(p_user uuid default null)
+returns table (user_id uuid, calendar text, as_of timestamptz)
+language sql volatile set search_path = public as $$
+  update day_settings s set block_calendar_next_at = now() + interval '30 seconds'
+  where s.block_calendar is not null and case when p_user is null then s.block_calendar_next_at <= now() else s.user_id = p_user end
+  returning s.user_id, s.block_calendar, now()
+$$;
+
+-- Makes the user's blocks from today to p_until match that calendar. p_events is everything in it for that time:
+-- [{ id, title, starts_at, ends_at, category_id, planned_id }], where planned_id is the block Cadence made the event for.
+--
+--   new event                 a new block, unless it's already over
+--   moved or renamed event    its block follows. Missed today and moved to later: it's planned again
+--   deleted event             its block goes, and so does any planned in Cadence alone
+--
+-- What happened stays on record: a block that was started, one skipped with a reason, and anything before today. Moving
+-- the event of one of those (except a started one) plans a new block.
+create or replace function cadence_sync_calendar_as(uid uuid, p_calendar text, p_as_of timestamptz, p_until timestamptz, p_events jsonb, p_error text default null)
+returns void
+language plpgsql set search_path = public as $$
+declare today timestamptz; e record; p planned_sessions; moved boolean;
+begin
+  perform pg_advisory_xact_lock(hashtext('cadence_calendar:' || uid));
+  if p_error is not null then
+    update day_settings set block_calendar_error = left(p_error, 300), block_calendar_next_at = now() + interval '5 minutes'
+    where user_id = uid and block_calendar = p_calendar;
+    return;
+  end if;
+  update day_settings set block_calendar_synced_at = p_as_of, block_calendar_error = null
+  where user_id = uid and block_calendar = p_calendar and (block_calendar_synced_at is null or block_calendar_synced_at <= p_as_of);
+  if not found then return; end if; -- another calendar was picked, or a newer reading got here first
+  select cadence_local_day(uid, now())::timestamp at time zone cadence_tz(timezone) into today from day_settings where user_id = uid;
+
+  for e in
+    select x.id, left(coalesce(x.title, ''), 200) as title, x.starts_at, x.ends_at, x.planned_id,
+      (select c.id from categories c where c.id = x.category_id and c.user_id = uid) as category_id
+    from jsonb_to_recordset(p_events) as x(id text, title text, starts_at timestamptz, ends_at timestamptz, category_id uuid, planned_id uuid)
+    where x.id is not null and x.ends_at > x.starts_at
+    order by x.starts_at
+  loop
+    select * into p from planned_sessions where user_id = uid and google_event_id = e.id order by created_at desc limit 1 for update;
+    if not found then
+      -- The block this event was made for, if its id hadn't been saved yet. Or one started before the calendar was picked.
+      update planned_sessions set google_event_id = e.id where id = (
+        select b.id from planned_sessions b where b.user_id = uid and b.google_event_id is null
+          and ((b.id = e.planned_id and b.status = 'planned')
+            or (b.status in ('started', 'caught_up') and b.category_id = e.category_id and b.starts_at < e.ends_at and b.ends_at > e.starts_at))
+        limit 1) returning * into p;
+    end if;
+    if p.id is not null then
+      continue when p.status in ('started', 'caught_up') or p.calendar_hold > p_as_of;
+      moved := p.starts_at <> e.starts_at or p.ends_at <> e.ends_at;
+      if moved and e.ends_at > now() and (p.status = 'skipped' or (p.status = 'missed' and p.starts_at < today)) then
+        update planned_sessions set google_event_id = null where id = p.id; -- and a new one is planned below
+      else
+        update planned_sessions set starts_at = e.starts_at, ends_at = e.ends_at, label = e.title,
+          category_id = case when label = e.title then coalesce(category_id, e.category_id) else e.category_id end,
+          status = case when status = 'missed' and moved and e.ends_at > now() then 'planned' else status end
+        where id = p.id and (moved or label <> e.title or (category_id is null and e.category_id is not null));
+        continue;
+      end if;
+    end if;
+    if e.ends_at > now() then
+      insert into planned_sessions (user_id, category_id, starts_at, ends_at, label, google_event_id)
+      values (uid, e.category_id, e.starts_at, e.ends_at, e.title, e.id);
+    end if;
+  end loop;
+
+  delete from planned_sessions b
+  where b.user_id = uid and b.status in ('planned', 'missed') and b.starts_at >= today and b.starts_at < p_until
+    and (b.calendar_hold is null or b.calendar_hold <= p_as_of)
+    and case when b.google_event_id is null then b.created_at < p_as_of - interval '2 minutes' -- it may be getting its event now
+             else not exists (select 1 from jsonb_array_elements(p_events) x where x->>'id' = b.google_event_id) end;
+end $$;
+
 -- ---------- for the signed-in user ----------
 
 create or replace function cadence_uid() returns uuid
@@ -404,6 +492,7 @@ language sql volatile security definer set search_path = public as $$ select cad
 -- The _as functions run with their caller's rights, and the Edge Function reads these tables. Supabase grants this by
 -- default; this covers projects where that's turned off.
 grant select, insert, update on planned_sessions, sessions, session_blocks to service_role;
+grant delete on planned_sessions to service_role; -- a block whose Google event is gone
 grant select on tasks, categories, text_messages to service_role;
 grant select, update on day_settings to service_role;
 
@@ -424,7 +513,8 @@ begin
   foreach f in array array[
     'cadence_move_session_as(uuid, uuid, timestamptz, timestamptz)', 'cadence_start_session_as(uuid, uuid, jsonb, text)',
     'cadence_skip_session_as(uuid, uuid, text)', 'cadence_finish_session_as(uuid, uuid, int)',
-    'cadence_add_session_as(uuid, uuid, timestamptz)', 'cadence_copy_day_as(uuid)', 'cadence_shorten_as(uuid, uuid, uuid)', 'cadence_drop_as(uuid, uuid)'
+    'cadence_add_session_as(uuid, uuid, timestamptz)', 'cadence_copy_day_as(uuid)', 'cadence_shorten_as(uuid, uuid, uuid)', 'cadence_drop_as(uuid, uuid)',
+    'cadence_calendar_due(uuid)', 'cadence_sync_calendar_as(uuid, text, timestamptz, timestamptz, jsonb, text)'
   ] loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
     execute format('grant execute on function %s to service_role', f);

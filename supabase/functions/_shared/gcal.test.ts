@@ -1,7 +1,7 @@
 // node --test supabase/functions/_shared/   (Node 22.18+ runs TypeScript directly)
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accessToken, createEvent, eventBody, GCalError, updateEvent } from "./gcal.ts";
+import { accessToken, createEvent, eventBody, GCalError, listEvents, updateEvent } from "./gcal.ts";
 
 const creds = { clientId: "client", clientSecret: "secret" };
 const soon = () => new Date(Date.now() + 30 * 60_000).toISOString();
@@ -133,4 +133,33 @@ test("updateEvent says when the event is gone, or Google refuses", async () => {
     await assert.rejects(updateEvent(fakeDb(conn()), creds, "ev1", event, fakeFetch(res).f), (e: GCalError) => e.code === "gone");
   }
   await assert.rejects(updateEvent(fakeDb(conn()), creds, "ev1", event, fakeFetch(new Response("", { status: 401 })).f), (e: GCalError) => e.code === "revoked");
+});
+
+test("listEvents reads every page of one calendar, timed events only", async () => {
+  const at = (h: number) => ({ dateTime: `2026-12-22T0${h}:00:00-08:00` });
+  const { f, calls } = fakeFetch(
+    json({ items: [{ id: "a_1", summary: " Bass ", start: at(1), end: at(2), extendedProperties: { private: { cadence: "planned_session:p1" } } }, { id: "day", start: { date: "2026-12-22" }, end: { date: "2026-12-23" } }], nextPageToken: "p2" }),
+    json({ items: [{ id: "b", start: at(3), end: at(4) }, { id: "c", status: "cancelled" }] }),
+  );
+  const got = await listEvents(fakeDb(conn()), creds, "blocks@group", new Date("2026-12-22T00:00:00Z"), new Date("2026-12-23T00:00:00Z"), f, "u1");
+  assert.deepEqual(got, [
+    { id: "a_1", title: "Bass", starts_at: at(1).dateTime, ends_at: at(2).dateTime, source: "planned_session:p1" },
+    { id: "b", title: "", starts_at: at(3).dateTime, ends_at: at(4).dateTime, source: null },
+  ]);
+  assert.match(calls[0].url, /\/calendars\/blocks%40group\/events\?.*singleEvents=true/);
+  assert.match(calls[1].url, /pageToken=p2/);
+});
+
+test("listEvents never takes a failed answer for an empty calendar", async () => {
+  const list = (r: Response) => listEvents(fakeDb(conn()), creds, "c", new Date(0), new Date(1), fakeFetch(r).f);
+  await assert.rejects(list(json({})), GCalError);
+  await assert.rejects(list(new Response("", { status: 404 })), (e: GCalError) => e.code === "gone");
+  assert.deepEqual(await list(json({ items: [] })), []);
+});
+
+test("events can go to another calendar than the primary one", async () => {
+  const { f, calls } = fakeFetch(json({ id: "ev1" }), json({ id: "ev1" }));
+  await createEvent(fakeDb(conn()), creds, event, f, "u1", "blocks@group");
+  await updateEvent(fakeDb(conn()), creds, "ev1", event, f, "u1", "blocks@group");
+  for (const c of calls) assert.match(c.url, /\/calendars\/blocks%40group\/events/);
 });

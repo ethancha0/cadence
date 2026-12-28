@@ -2,11 +2,12 @@
 // check the rules and write. Runs with the service role, which bypasses row-level security, so every query here filters
 // by the user the phone number belongs to. No npm: imports, so `node --test` can load it.
 //
-// They pass through a shared number, so a reply about a block names its category and never a label, and tasks are named
-// only when the text was about tasks. Written like a friend texting: lowercase, no full stop at the end, plain characters.
+// They pass through a shared number, so a reply about a block names its category, not its label, unless it has no category.
+// Tasks are named only when the text was about tasks. Written like a friend texting: lowercase, no full stop at the end, plain characters.
 import type { PlannedSession } from "../../../lib/types.ts";
 import { type Command, dayBegins, type Hours, localDate, type Named, parseReply, sayClock, sayDate, sayRange, SKIP_REASONS, unclear } from "../../../lib/when.ts";
-import { type Creds, GCalError, updateEvent } from "./gcal.ts";
+import { syncBlocks } from "./calendar-sync.ts";
+import { createEvent, type Creds, GCalError, updateEvent } from "./gcal.ts";
 import { loadPlanning, startBlocks } from "./plan.ts";
 import { type Ask, commandsFrom, type Facts, plainAnswer, promptFor, sinceMonday, SYSTEM } from "./understand.ts";
 
@@ -32,6 +33,7 @@ export interface Answer {
 interface Block {
   id: string;
   category: string | null;
+  label: string;
   status: PlannedSession["status"];
   starts_at: string;
   ends_at: string;
@@ -63,6 +65,11 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const now = new Date(m.received_at);
   const own = (table: string, cols: string) => db.from(table).select(cols).eq("user_id", uid);
 
+  // First, whatever was moved in Google Calendar since the last look.
+  const calendar = await syncBlocks(db, creds, f, uid);
+  const [picked] = calendar === "off" ? [] : await must<{ block_calendar: string | null }[]>(own("day_settings", "block_calendar"));
+  const blockCalendar = picked?.block_calendar ?? null;
+
   const [settings, categories, texts] = await Promise.all([
     must<{ timezone: string; day_start: string; wind_down: string }[]>(own("day_settings", "timezone, day_start, wind_down")),
     must<Facts["categories"]>(own("categories", "id, name, weekly_goal_minutes").eq("archived", false).order("position", { ascending: true })),
@@ -76,14 +83,14 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
 
   const asked = texts[0]?.kind === "ask_reason" ? "reason" : texts[0]?.session_id ? "minutes" : undefined;
   const cmd = parseReply(m.body, { now, hours, categories, asked });
-  const nameOf = (b: Pick<Block, "category">) => b.category ?? "Session";
+  const nameOf = (b: Pick<Block, "category" | "label">) => b.category ?? (b.label.trim().slice(0, 40) || "Session");
   const range = (b: Pick<Block, "starts_at" | "ends_at">) => sayRange(tz, new Date(b.starts_at), new Date(b.ends_at), now);
   const known = () => (categories.length ? `, you've got ${categories.map((c) => c.name).join(", ")}` : "");
   const overlapNote = (o: Block[]) => (o.length ? `. heads up, that overlaps ${o.map((b) => `${nameOf(b)} at ${sayClock(tz, new Date(b.starts_at))}`).join(" and ")}` : "");
 
   // ---------- which block ----------
 
-  const COLS = "id, category_id, status, starts_at, ends_at, plan, google_event_id";
+  const COLS = "id, category_id, label, status, starts_at, ends_at, plan, google_event_id";
   type Row = PlannedSession & { google_event_id: string | null };
   const lastTexted = async (): Promise<Row | undefined> => {
     const id = texts.find((t) => t.planned_id)?.planned_id;
@@ -108,20 +115,38 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     if (!category) return ahead && Date.parse(ahead.starts_at) <= now.getTime() ? ahead : last;
     return ahead ?? near.filter((b) => Date.parse(b.starts_at) <= now.getTime()).at(-1);
   };
+  /** After a list of blocks, when it might be out of date. */
+  const stale = calendar === "failed" ? "\n(couldn't check your google calendar just now, so this might be old)" : "";
   const none = (category: Named | undefined, example: string): Answer => ({
     body: category ? `don't see a ${category.name} block to change. say ${category.name.toLowerCase()} 4pm and i'll plan one` : `which block? say like ${example}, or today to see what you've got`,
   });
 
   // ---------- actions ----------
 
-  /** Moves the Google events Cadence made, too. The blocks stay moved whatever Google says. */
+  /**
+   * Makes Google Calendar match. Blocks planned in Cadence stay moved whatever Google says, and only the ones that have an
+   * event need this. When blocks come from a calendar, that has the last word: what it didn't take is undone.
+   */
   const syncGoogle = async (blocks: Block[]): Promise<string> => {
-    const results = await Promise.allSettled(
-      blocks.filter((b) => b.google_event_id).map((b) => updateEvent(db, creds, b.google_event_id!, { start: b.starts_at, end: b.ends_at, timeZone: tz }, f, uid)),
-    );
+    const results = await Promise.allSettled(blocks.filter((b) => b.google_event_id || blockCalendar).map(async (b) => {
+      const time = { start: b.starts_at, end: b.ends_at, timeZone: tz };
+      try {
+        if (b.google_event_id) return void (await updateEvent(db, creds, b.google_event_id, time, f, uid, blockCalendar ?? "primary"));
+        const made = await createEvent(db, creds, { title: b.label || nameOf(b), ...time, source: `planned_session:${b.id}` }, f, uid, blockCalendar!);
+        await must(db.from("planned_sessions").update({ google_event_id: made.id }).eq("id", b.id).eq("user_id", uid).select("id"));
+      } catch (e) {
+        if (blockCalendar) {
+          const row = b.google_event_id ? db.from("planned_sessions").update({ calendar_hold: null }) : db.from("planned_sessions").delete();
+          await row.eq("id", b.id).eq("user_id", uid).select("id"); // one with an event goes back at the next sync
+        }
+        throw e;
+      }
+    }));
     const failed = results.filter((r) => r.status === "rejected");
     for (const r of failed) if (!(r.reason instanceof GCalError)) console.error("Google Calendar write failed", r.reason);
-    return failed.length ? ". couldn't update your google calendar tho" : "";
+    if (!failed.length) return "";
+    if (!blockCalendar) return ". couldn't update your google calendar tho";
+    return `. wait no, google calendar didn't save ${failed.length === blocks.length ? "that" : "all of that"}, so it's staying how it is there`;
   };
 
   const move = async (b: Pick<Row, "id">, at: Date, minutes?: number): Promise<Answer> => {
@@ -172,7 +197,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           if (b) [category, reason] = [undefined, c.rest];
         }
         if (!b) return none(category, "skip bass");
-        const name = categories.find((x) => x.id === b.category_id)?.name ?? "it";
+        const name = categories.find((x) => x.id === b.category_id)?.name ?? (b.label.trim().slice(0, 40) || "it");
         if (!reason && b.status !== "started" && b.status !== "caught_up" && b.status !== "skipped") {
           return { body: `why skip ${name}? ${SKIP_REASONS.map((r, i) => `${i + 1} ${r.toLowerCase()}`).join(", ")}, or just tell me`, kind: "ask_reason", planned: b.id };
         }
@@ -214,21 +239,22 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           own("planned_sessions", `${COLS}, session_id`).gte("starts_at", dayBegins(tz, now).toISOString()).lt("starts_at", dayBegins(tz, now, 1).toISOString())
             .order("starts_at", { ascending: true }),
         );
-        if (!blocks.length) return { body: "nothing planned today. say same to copy your last planned day, or something like bass 4pm" };
+        if (!blocks.length) return { body: `nothing ${blockCalendar ? "on your calendar" : "planned"} today. say same to copy your last planned day, or something like bass 4pm${stale}` };
         const running = await must<{ id: string }[]>(own("sessions", "id").is("ended_at", null));
         const status = (b: Row & { session_id: string | null }) =>
           b.status === "started" ? (running.some((s) => s.id === b.session_id) ? "running" : "done")
           : b.status === "caught_up" ? "done"
           : b.status === "planned" && Date.parse(b.starts_at) <= now.getTime() ? "now, not started" : b.status;
         const all = new Map((await must<Named[]>(own("categories", "id, name"))).map((x) => [x.id, x.name]));
-        return { body: ["here's today:", ...blocks.map((b) => `${range(b)} ${all.get(b.category_id ?? "") ?? "Session"}: ${status(b)}`)].join("\n") };
+        return { body: ["here's today:", ...blocks.map((b) => `${range(b)} ${nameOf({ category: all.get(b.category_id ?? "") ?? null, label: b.label })}: ${status(b)}`)].join("\n") + stale };
       }
 
       case "same": {
         const r = await must<{ added: Block[]; past: { category: string; starts_at: string }[] }>(db.rpc("cadence_copy_day_as", { uid }));
+        const google = await syncGoogle(r.added.filter((b) => !b.google_event_id)); // the ones that were there already have one
         const gone = r.past.map((p) => `${p.category} ${sayClock(tz, new Date(p.starts_at))}`).join(", ");
         const added = r.added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ");
-        return { body: `${added ? `you're set for today: ${added}` : "those times already passed today. try something like bass 4pm"}${gone && added ? `. left out ${gone}, already passed` : ""}` };
+        return { body: `${added ? `you're set for today: ${added}` : "those times already passed today. try something like bass 4pm"}${gone && added ? `. left out ${gone}, already passed` : ""}${google}` };
       }
 
       case "plan": {
@@ -253,7 +279,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
             clashes.push(...sized.overlaps);
           }
         }
-        const said = added.length ? [`ok, planned ${added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ")}${overlapNote([...new Map(clashes.map((b) => [b.id, b])).values()])}`] : [];
+        const google = await syncGoogle(added);
+        const said = added.length ? [`ok, planned ${added.map((b) => `${nameOf(b)} ${range(b)}`).join(", ")}${overlapNote([...new Map(clashes.map((b) => [b.id, b])).values()])}${google}`] : [];
         return { body: [...said, ...notes].join(". "), planned: added.length === 1 ? added[0].id : null };
       }
 
@@ -323,7 +350,8 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
     } catch (e) {
       if (!(e instanceof Refusal)) throw e;
       // What to reply next, where the refusal doesn't say.
-      const body = e.message.replace(/Finish it first\.$/, "say done to finish it first").replace(/Move it to a new time( first| instead)?\.$/, "send me a new time, like 4pm");
+      const body = e.message.replace(/Finish it first\.$/, "say done to finish it first").replace(/Move it to a new time( first| instead)?\.$/, "send me a new time, like 4pm")
+        .replace(/^That session has no category.*/, "i can't tell which category that one is. put the category's name in its title, then say go again");
       return { body: casual(body), planned: texts.find((t) => t.planned_id)?.planned_id ?? null };
     }
   };
@@ -333,7 +361,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
   const facts = async (): Promise<Facts> => {
     const [blocks, logged, running, tasks, recent] = await Promise.all([
       must<Facts["blocks"]>(
-        own("planned_sessions", "id, category_id, status, starts_at, ends_at, session_id").gte("starts_at", dayBegins(tz, now, -7).toISOString())
+        own("planned_sessions", "id, category_id, label, status, starts_at, ends_at, session_id").gte("starts_at", dayBegins(tz, now, -7).toISOString())
           .lt("starts_at", dayBegins(tz, now, 8).toISOString()).order("starts_at", { ascending: true }).limit(150),
       ),
       must<Facts["logged"]>(
@@ -347,7 +375,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           .order("created_at", { ascending: false }).limit(8),
       ),
     ]);
-    return { now, hours, categories, blocks, logged, running: running[0] ?? null,
+    return { now, hours, calendar, categories, blocks, logged, running: running[0] ?? null,
       // An archived category's tasks don't show on the Tasks page either.
       tasks: tasks.filter((t) => categories.some((c) => c.id === t.category_id)), texts: recent.reverse(), about: texts.find((t) => t.planned_id)?.planned_id ?? null };
   };

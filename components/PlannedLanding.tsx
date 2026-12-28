@@ -7,6 +7,12 @@ import { clockTime, displayStatus, timeRange } from "@/lib/day";
 import { useNow, useStore } from "@/lib/store";
 import type { PlannedSession } from "@/lib/types";
 
+/** Where blocks are planned: the Google calendar they come from, or the Week page. */
+export function PlanLink() {
+  const { blockCalendar } = useStore();
+  return blockCalendar ? <a href="https://calendar.google.com/calendar/r/week">Open Google Calendar</a> : <Link href="/week">Open your week</Link>;
+}
+
 /**
  * Shell for the pages reminder links open (/session/start, /catch-up, /skip): finds the planned
  * session from `?planned=`, and when it's no longer `planned`, says what happened instead of `children`.
@@ -21,8 +27,8 @@ export function PlannedLanding({ children }: { children: (p: PlannedSession, now
   const p = data.planned.find((x) => x.id === id);
   if (!p) {
     return (
-      <Gone title="This session isn't on your week">
-        It may have been removed. <Link href="/week">Open your week</Link> to plan another.
+      <Gone title="This session isn't planned any more">
+        It may have been removed. <PlanLink /> to plan another.
       </Gone>
     );
   }
@@ -32,7 +38,7 @@ export function PlannedLanding({ children }: { children: (p: PlannedSession, now
 
   const session = sessions.find((s) => s.id === p.session_id);
   const running = live && live.session.id === p.session_id;
-  const next = running ? <Link href="/session">Go to the session</Link> : <Link href="/week">Open your week</Link>;
+  const next = running ? <Link href="/session">Go to the session</Link> : <PlanLink />;
   const title =
     status === "started"
       ? `Already started${session ? ` at ${clockTime(session.started_at)}` : ""}`

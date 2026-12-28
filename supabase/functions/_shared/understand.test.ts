@@ -9,6 +9,7 @@ const facts: Facts = {
   now: new Date(at("2026-12-29T18:05")), // a Tuesday
   hours: { timezone: "America/Los_Angeles", dayStart: "08:00:00", windDown: "23:00:00" },
   categories: [{ id: "b", name: "Bass", weekly_goal_minutes: 300 }, { id: "l", name: "LeetCode" }],
+  calendar: "off",
   blocks: [
     block("p1", "b", "2026-12-27T08:30", "2026-12-27T09:30", "started", "s0"),
     block("p2", "b", "2026-12-29T08:30", "2026-12-29T09:30", "missed"),

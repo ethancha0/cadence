@@ -55,6 +55,7 @@ function useStoreValue({ poll }: StoreOptions = {}) {
   const [data, setData] = useState<Snapshot>(EMPTY);
   const [settings, setSettings] = useState<Settings>({ requireNotes: true });
   const [daySettings, setDaySettings] = useState<DaySettings>(DEFAULT_DAY_SETTINGS);
+  const [blockCalendar, setBlockCalendarId] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [plan, setPlan] = useState<Plan>({ selected: [], length: null, overrides: {}, order: [] });
@@ -65,12 +66,13 @@ function useStoreValue({ poll }: StoreOptions = {}) {
   const reload = useCallback(async () => {
     if (!backend) return;
     const gen = writes.current.gen;
-    return Promise.all([backend.load(), backend.loadSettings(), backend.loadDaySettings().catch(() => DEFAULT_DAY_SETTINGS)]).then(
-      ([snap, s, day]) => {
+    return Promise.all([backend.load(), backend.loadSettings(), backend.loadDaySettings().catch(() => DEFAULT_DAY_SETTINGS), backend.loadBlockCalendar()]).then(
+      ([snap, s, day, cal]) => {
         if (gen !== writes.current.gen || writes.current.pending) return;
         setData(snap);
         setSettings(s);
         setDaySettings(day);
+        setBlockCalendarId(cal);
         setError(null);
         setReady(true);
       },
@@ -463,6 +465,15 @@ function useStoreValue({ poll }: StoreOptions = {}) {
     [backend, fail],
   );
 
+  /** Take blocks from this Google calendar, or with null, plan them in Cadence. Throws if it couldn't be saved. */
+  const setBlockCalendar = useCallback(
+    async (id: string | null) => {
+      await backend?.saveBlockCalendar(id);
+      setBlockCalendarId(id);
+    },
+    [backend],
+  );
+
   // ---------- week timeblocks ----------
 
   const addPlanned = useCallback(
@@ -555,6 +566,8 @@ function useStoreValue({ poll }: StoreOptions = {}) {
     updateSettings,
     daySettings,
     updateDaySettings,
+    blockCalendar,
+    setBlockCalendar,
     setCategoryGoal: (id: string, minutes: number | null) => void patch("categories", id, { weekly_goal_minutes: minutes }),
     setCategoryColor: (id: string, color: CalColor) => void patch("categories", id, { color }),
     setCategorySheet: (id: string, p: Pick<Category, "sheet_goal" | "sheet_full_minutes">) => patch("categories", id, p),

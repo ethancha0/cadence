@@ -76,13 +76,16 @@ export function SheetSettings() {
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [log, setLog] = useState<{ log_texts: boolean; log_texts_error: string | null } | null>(null); // null: supabase/text-log.sql hasn't been run
 
   const load = useCallback(async () => {
     const sb = createClient();
-    const [settings, sync] = await Promise.all([
+    const [settings, sync, texts] = await Promise.all([
       sb.from("day_settings").select("sheet_id").maybeSingle(),
       sb.from("sheet_sync").select("goal, day, dirty_at, synced_at, sheet_row, last_status, last_error").order("day", { ascending: false }).limit(30),
+      sb.from("day_settings").select("log_texts, log_texts_error").maybeSingle(),
     ]);
+    setLog(texts.data);
     setProblem(message(settings.error ?? sync.error));
     const id = (settings.data as { sheet_id?: string | null } | null)?.sheet_id ?? null;
     setSheetId(id);
@@ -134,6 +137,17 @@ export function SheetSettings() {
     setBusy(false);
     if (error) return setProblem(message(error));
     setNote(data ? `Queued ${data} day${data === 1 ? "" : "s"}. They'll be in the Sheet within a minute.` : "Nothing to sync in the last 7 days.");
+    await load();
+  };
+
+  const saveLog = async (on: boolean) => {
+    setBusy(true);
+    const sb = createClient();
+    const { data: auth } = await sb.auth.getUser();
+    const { error } = await sb.from("day_settings").update({ log_texts: on, log_texts_error: null, log_texts_next_at: new Date(0).toISOString() }).eq("user_id", auth.user?.id ?? "");
+    setBusy(false);
+    if (error) return setProblem(message(error));
+    setNote(on ? "On. The texts so far will be in the Sheet within 5 minutes." : "Texts are no longer copied. The rows already there stay.");
     await load();
   };
 
@@ -213,6 +227,21 @@ export function SheetSettings() {
                 Sync the last 7 days
               </button>
             </div>
+            {log ? (
+              <label className="cal-toggle">
+                <input type="checkbox" checked={log.log_texts} disabled={busy} onChange={(e) => void saveLog(e.target.checked)} />
+                <span className="small">Copy my texts to a Texts tab, both ways, to look for patterns. Anyone who can open the Sheet can read them.</span>
+              </label>
+            ) : (
+              <p className="text-muted xsmall" style={{ margin: 0 }}>
+                To copy your texts to the Sheet too, run supabase/text-log.sql in the Supabase SQL editor.
+              </p>
+            )}
+            {log?.log_texts_error && (
+              <p className="xsmall" style={{ margin: 0, color: "var(--color-accent-700)" }}>
+                Texts: {log.log_texts_error}
+              </p>
+            )}
             {failing.map((r) => (
               <p key={`${r.goal}:${r.day}`} className="xsmall" style={{ margin: 0, color: "var(--color-accent-700)" }}>
                 {r.day} · {r.goal}: {r.last_error}

@@ -107,7 +107,13 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
       };
     }
   };
-  const toCalendar = (e: NewEvent) => onCalendar(() => createEvent(db, creds, e, opts.fetch));
+  const toCalendar = (e: NewEvent, calendarId?: string) => onCalendar(() => createEvent(db, creds, e, opts.fetch, undefined, calendarId));
+  /** The Google calendar blocks come from, if the user picked one. That calendar has the last word on a block's time. */
+  const blockCalendar = async (): Promise<string | undefined> => {
+    const { data, error } = await db.from("day_settings").select("block_calendar").maybeSingle();
+    if (error && !missingColumn(error, "block_calendar")) throw new Error(error.message);
+    return (data as { block_calendar?: string | null } | null)?.block_calendar ?? undefined;
+  };
 
   // ---------- read ----------
 
@@ -390,7 +396,7 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
     {
       title: "Plan a session",
       description:
-        "Put a timeblock for a category on the Week page. Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone (see list_categories). Optionally assign tasks; their minutes are split when the session starts. Text reminders, if set up, cover it like any other block. It also goes on the user's primary Google Calendar if they connected it in Settings (add_to_google_calendar: false to skip): the result's google_calendar has the event id and link, or why it couldn't be added; the session is saved either way. move_planned_session moves that event too; moving or deleting the block in Cadence itself doesn't.",
+        "Plan a timeblock for a category. Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone (see list_categories). Optionally assign tasks; their minutes are split when the session starts. Text reminders, if set up, cover it like any other block. If the user's blocks come from a Google calendar they picked in Settings, it's always added there, and nothing is planned if that fails. Otherwise it goes on their primary Google Calendar if they connected it (add_to_google_calendar: false to skip), and the session is saved either way: the result's google_calendar has the event id and link, or why it couldn't be added.",
       inputSchema: z.object({
         category: z.string().describe("Category id or name"),
         starts_at: z.string(),
@@ -409,13 +415,14 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
         if (minutes > 8 * 60) throw new Error("A session can be at most 8 hours.");
         const tasks = task_ids?.length ? (must(await db.from("tasks").select("id, title, category_id").in("id", task_ids)) as Task[]) : [];
         const plan: PlanItem[] = tasks.map((t) => ({ task_id: t.id, task_title: t.title, category_id: t.category_id, minutes: 0, suggested: 0 }));
+        const calendarId = await blockCalendar();
         const overlaps = must(
           await db.from("planned_sessions").select("id, starts_at, ends_at, status").lt("starts_at", e).gt("ends_at", s).not("status", "in", "(skipped,missed)"),
         ) as PlannedSession[];
         let row = must(await db.from("planned_sessions").insert({ category_id: cat.id, starts_at: s, ends_at: e, label: label ?? "", plan }).select().single()) as PlannedSession;
         const tz = await timezone(db);
         let google_calendar: Record<string, unknown> | undefined;
-        if (add_to_google_calendar) {
+        if (add_to_google_calendar || calendarId) {
           google_calendar = await toCalendar({
             title: label || cat.name,
             description: ["Planned in Cadence", ...tasks.map((t) => `• ${t.title}`)].join("\n"),
@@ -423,7 +430,11 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
             end: e,
             timeZone: tz,
             source: `planned_session:${row.id}`,
-          });
+          }, calendarId);
+          if (calendarId && google_calendar.error) {
+            await db.from("planned_sessions").delete().eq("id", row.id);
+            throw new Error(`Not planned: it couldn't be added to Google Calendar, where the user's blocks come from. ${google_calendar.error}`);
+          }
           // Kept on the block so the Week page doesn't show it twice. Projects without the column (google.sql not re-run) skip it.
           if (typeof google_calendar.event_id === "string") {
             const u = await db.from("planned_sessions").update({ google_event_id: google_calendar.event_id }).eq("id", row.id).select().single();
@@ -446,7 +457,7 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
     {
       title: "Move a planned session",
       description:
-        "Move a timeblock to a new time (get its id from list_planned_sessions). Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone. It keeps its length unless ends_at is given. A missed or skipped session stays on record as it was, and a new block is planned at the new time. Its text reminders go out again, and the Google Calendar event Cadence made for it moves too: google_calendar says how that went, and the session is moved either way. Overlaps with other Cadence blocks are allowed and reported.",
+        "Move a timeblock to a new time (get its id from list_planned_sessions). Times are ISO 8601 with an offset, or wall-clock 'YYYY-MM-DDTHH:MM' in the user's timezone. It keeps its length unless ends_at is given. A missed or skipped session stays on record as it was, and a new block is planned at the new time. Its text reminders go out again, and its Google Calendar event moves too: google_calendar says how that went. The session is moved either way, unless the user's blocks come from a Google calendar they picked in Settings, which has the last word. Overlaps with other Cadence blocks are allowed and reported.",
       inputSchema: z.object({ planned_id: z.uuid(), starts_at: z.string(), ends_at: z.string().optional() }),
     },
     ({ planned_id, starts_at, ends_at }) =>
@@ -457,9 +468,14 @@ export function cadenceServer(db: Db, opts: Options = {}): McpServer {
         });
         const tz = await timezone(db);
         const [starts, ends] = [localTime(tz, block.starts_at), localTime(tz, block.ends_at)];
+        const calendarId = await blockCalendar();
         const google_calendar = block.google_event_id
-          ? await onCalendar(() => updateEvent(db, creds, block.google_event_id!, { start: block.starts_at, end: block.ends_at, timeZone: tz }, opts.fetch))
+          ? await onCalendar(() => updateEvent(db, creds, block.google_event_id!, { start: block.starts_at, end: block.ends_at, timeZone: tz }, opts.fetch, undefined, calendarId))
           : undefined;
+        if (calendarId && google_calendar && "error" in google_calendar) {
+          await db.from("planned_sessions").update({ calendar_hold: null }).eq("id", block.id); // the next sync puts it back
+          throw new Error(`Not moved: Google Calendar, where the user's blocks come from, didn't take the new time. ${google_calendar.error}`);
+        }
         return {
           message: new_block ? `Planned a new ${nameOf(block)} session for ${starts}. The old one stays on record.` : `Moved ${nameOf(block)} to ${starts}.`,
           planned_id: block.id,

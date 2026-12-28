@@ -40,7 +40,13 @@ alter table day_settings
   add column if not exists morning_at time not null default '08:15',
   add column if not exists morning_sent_on date,
   add column if not exists remind_callout boolean not null default true,
-  add column if not exists texts_paused_until date;            -- the local day texts come back on
+  add column if not exists texts_paused_until date,            -- the local day texts come back on
+  -- The Google calendar blocks come from (its id); null = they're planned in Cadence. cadence-text copies it into
+  -- planned_sessions, with cadence_sync_calendar_as() in session-actions.sql.
+  add column if not exists block_calendar text,
+  add column if not exists block_calendar_next_at timestamptz not null default '-infinity', -- when to read it again
+  add column if not exists block_calendar_synced_at timestamptz,
+  add column if not exists block_calendar_error text;
 alter table planned_sessions add column if not exists callout_sent_at timestamptz;
 
 -- Texts out (the send queue) and in (dedupe, and what a reply refers to).
@@ -335,6 +341,8 @@ begin
                     and (m.kind in ('test', 'reply', 'ask_reason') or not cadence_texts_paused(s)))
       or (m.kind in ('start', 'nudge') and not exists (
             select 1 from planned_sessions p where p.id = m.planned_id and p.status = 'planned' and p.starts_at <= now()))
+      -- Moved to later in Google Calendar just before it ended: it wasn't missed after all.
+      or (m.kind = 'callout' and exists (select 1 from planned_sessions p where p.id = m.planned_id and p.status = 'planned'))
     );
   -- Too late, or out of tries.
   update text_messages set status = 'failed',
@@ -431,12 +439,12 @@ end $$;
 create or replace function cadence_text_reply(p_msg uuid, p_body text, p_kind text default 'reply', p_planned uuid default null, p_session uuid default null)
 returns void
 language plpgsql volatile security definer set search_path = public as $$
-declare m text_messages;
+declare m text_messages; about uuid := (select id from planned_sessions where id = p_planned); -- null if that block is gone by now
 begin
-  update text_messages set status = 'processed', planned_id = p_planned, session_id = p_session
+  update text_messages set status = 'processed', planned_id = about, session_id = p_session
   where id = p_msg and direction = 'in' and status = 'received' returning * into m;
   if not found or p_body is null then return; end if;
-  perform cadence_text_queue(m.user_id, p_kind, p_body, p_planned, now() + interval '10 minutes', p_session);
+  perform cadence_text_queue(m.user_id, p_kind, p_body, about, now() + interval '10 minutes', p_session);
   perform cadence_text_kick();
 end $$;
 
@@ -558,9 +566,11 @@ begin
       now() + interval '1 hour')
   ) select count(*) into n from sent;
 
-  -- 7. Send: what was just queued, and what an earlier run left waiting.
+  -- 7. Send: what was just queued, and what an earlier run left waiting. The function reads the calendar blocks come from
+  --    before it sends, so a block moved a moment ago isn't texted about at its old time.
   perform cadence_text_sweep();
-  if exists (select 1 from text_messages where status in ('queued', 'sending') and next_try_at <= now()) then
+  if exists (select 1 from text_messages where status in ('queued', 'sending') and next_try_at <= now())
+    or exists (select 1 from day_settings where block_calendar is not null and block_calendar_next_at <= now()) then
     perform cadence_text_kick();
   end if;
 end $$;

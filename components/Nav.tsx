@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import { useStore } from "@/lib/store";
 
 export function Nav() {
-  const { live, catName } = useStore();
+  const { ready, live, catName, blockCalendar } = useStore();
   const path = usePathname();
   const current = (href: string, also: string[] = []) =>
     path === href || also.some((p) => path.startsWith(p)) ? "page" : undefined;
@@ -20,9 +20,12 @@ export function Nav() {
           Session
         </Link>
         {live && <span className="tag tag-accent">Live · {catName(live.block.category_id)}</span>}
-        <Link className="btn btn-ghost" href="/week" aria-current={current("/week")}>
-          Week
-        </Link>
+        {/* Blocks from Google Calendar are planned there, so there's no week to plan here. */}
+        {ready && !blockCalendar && (
+          <Link className="btn btn-ghost" href="/week" aria-current={current("/week")}>
+            Week
+          </Link>
+        )}
         <Link className="btn btn-ghost" href="/tasks" aria-current={current("/tasks")}>
           Tasks
         </Link>

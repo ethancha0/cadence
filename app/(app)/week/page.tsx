@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, Play, RotateCw, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { PlanLink } from "@/components/PlannedLanding";
 import { timeToHours } from "@/lib/calendar";
 import { startOfWeek } from "@/lib/format";
 import { minutesLeft, useNow, useStore } from "@/lib/store";
@@ -48,6 +49,17 @@ const calVars = (c: CalColor) => ({ background: `var(--cal-${c}-bg)`, color: `va
 const planItem = (t: Task) => ({ task_id: t.id, task_title: t.title, category_id: t.category_id, minutes: 0, suggested: 0 });
 
 export default function WeekPage() {
+  const { ready, blockCalendar } = useStore();
+  if (ready && blockCalendar) {
+    return (
+      <div className="phone-page">
+        <h1 className="phone-title">Your week is in Google Calendar.</h1>
+        <p className="text-muted" style={{ margin: 0 }}>
+          Cadence follows your timeblock calendar, so add, move and delete blocks there. <PlanLink />, or change this in <Link href="/settings">Settings</Link>.
+        </p>
+      </div>
+    );
+  }
   return (
     <Suspense fallback={<p className="text-muted">Loading…</p>}>
       <Week />

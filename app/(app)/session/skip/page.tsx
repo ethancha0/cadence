@@ -1,8 +1,7 @@
 "use client";
 
-import Link from "next/link";
 import { Suspense, useState } from "react";
-import { PlannedLanding } from "@/components/PlannedLanding";
+import { PlanLink, PlannedLanding } from "@/components/PlannedLanding";
 import { timeRange } from "@/lib/day";
 import { useStore } from "@/lib/store";
 import type { PlannedSession } from "@/lib/types";
@@ -17,7 +16,7 @@ export default function SkipPage() {
         <span className="card-kicker">Skipped · {timeRange(done.starts_at, done.ends_at)}</span>
         <h1 className="phone-title">Skipped. Its tasks are back in your suggestions.</h1>
         <p className="text-muted" style={{ margin: 0 }}>
-          <Link href="/week">Open your week</Link> to find another time.
+          <PlanLink /> to find another time.
         </p>
       </div>
     );

@@ -14,11 +14,11 @@ const AUTHORIZATION_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const CAN_READ = [
   "your categories and weekly goals",
   "your to-dos",
-  "your planned sessions on the Week page, including skips and their reasons",
+  "your planned sessions, including skips and their reasons",
   "minutes logged per category",
   "your pro and delta notes",
 ];
-const CAN_WRITE = ["add to-dos and mark them done", "plan sessions on the Week page", "add pro and delta notes"];
+const CAN_WRITE = ["add to-dos and mark them done", "plan and move sessions", "add pro and delta notes"];
 
 async function decide(form: FormData) {
   "use server";

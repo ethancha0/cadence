@@ -1,4 +1,4 @@
-// Google Calendar from the Edge Functions: adds and moves events on the user's primary calendar with the grant they gave in
+// Google Calendar from the Edge Functions: reads, adds and moves events with the grant the user gave in
 // Settings → Connect Google Calendar (the google_connections row, which RLS lets only its owner read). The same OAuth
 // client as lib/google.ts, so the function needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET as secrets to refresh it.
 // No npm: imports, so `node --test` can load it (gcal.test.ts).
@@ -110,10 +110,49 @@ async function refusal(res: Response): Promise<GCalError> {
   return new GCalError(`Google answered ${res.status}.`);
 }
 
-/** Adds the event to the user's primary Google calendar. */
-export async function createEvent(db: Db, creds: Creds, e: NewEvent, f: Fetch = fetch, userId?: string): Promise<{ id: string; link: string | null }> {
+export interface TimedEvent {
+  id: string;
+  title: string;
+  starts_at: string;
+  ends_at: string;
+  /** What Cadence wrote in NewEvent.source, for an event it made. */
+  source: string | null;
+}
+
+/** Every timed event of one calendar that overlaps [from, to), recurring ones expanded, each with its own id. */
+export async function listEvents(db: Db, creds: Creds, calendarId: string, from: Date, to: Date, f: Fetch = fetch, userId?: string): Promise<TimedEvent[]> {
   const tok = await accessToken(db, creds, await connection(db, userId), f);
-  const res = await f(`${API}/calendars/primary/events?fields=id,htmlLink`, {
+  const out: TimedEvent[] = [];
+  let pageToken = "";
+  do {
+    const params = new URLSearchParams({
+      timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: "true", maxResults: "2500",
+      fields: "items(id,summary,status,start,end,extendedProperties/private/cadence),nextPageToken", ...(pageToken && { pageToken }),
+    });
+    const res = await f(`${API}/calendars/${encodeURIComponent(calendarId)}/events?${params}`, {
+      method: "GET", headers: { Authorization: `Bearer ${tok}` }, signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (res.status === 404) throw new GCalError("The calendar your blocks come from is no longer in your Google account. Pick another in Cadence's Settings.", "gone");
+    if (!res.ok) throw await refusal(res);
+    const page = (await res.json()) as {
+      items?: { id: string; summary?: string; status?: string; start?: { dateTime?: string }; end?: { dateTime?: string }; extendedProperties?: { private?: { cadence?: string } } }[];
+      nextPageToken?: string;
+    };
+    // An answer without a list isn't an empty calendar.
+    if (!Array.isArray(page.items)) throw new GCalError("Google sent an answer Cadence couldn't read.");
+    for (const e of page.items) {
+      if (e.status === "cancelled" || !e.start?.dateTime || !e.end?.dateTime) continue; // all-day events have a date instead
+      out.push({ id: e.id, title: (e.summary ?? "").trim(), starts_at: e.start.dateTime, ends_at: e.end.dateTime, source: e.extendedProperties?.private?.cadence ?? null });
+    }
+    pageToken = page.nextPageToken ?? "";
+  } while (pageToken);
+  return out;
+}
+
+/** Adds the event to one of the user's Google calendars, their primary one unless told otherwise. */
+export async function createEvent(db: Db, creds: Creds, e: NewEvent, f: Fetch = fetch, userId?: string, calendarId = "primary"): Promise<{ id: string; link: string | null }> {
+  const tok = await accessToken(db, creds, await connection(db, userId), f);
+  const res = await f(`${API}/calendars/${encodeURIComponent(calendarId)}/events?fields=id,htmlLink`, {
     method: "POST",
     headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
     body: JSON.stringify(eventBody(e)),
@@ -124,13 +163,13 @@ export async function createEvent(db: Db, creds: Creds, e: NewEvent, f: Fetch = 
   return { id: out.id, link: out.htmlLink ?? null };
 }
 
-/** Moves an event Cadence added to a new time. Its title, description and anything the user changed stay. */
+/** Moves an event to a new time, one date only if it repeats. Its title, description and anything the user changed stay. */
 export async function updateEvent(
-  db: Db, creds: Creds, eventId: string, e: Pick<NewEvent, "start" | "end" | "timeZone">, f: Fetch = fetch, userId?: string,
+  db: Db, creds: Creds, eventId: string, e: Pick<NewEvent, "start" | "end" | "timeZone">, f: Fetch = fetch, userId?: string, calendarId = "primary",
 ): Promise<{ id: string; link: string | null }> {
   const { start, end } = eventBody({ title: "", ...e });
   const tok = await accessToken(db, creds, await connection(db, userId), f);
-  const res = await f(`${API}/calendars/primary/events/${encodeURIComponent(eventId)}?fields=id,htmlLink,status`, {
+  const res = await f(`${API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}?fields=id,htmlLink,status`, {
     method: "PATCH",
     headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
     body: JSON.stringify({ start, end }),

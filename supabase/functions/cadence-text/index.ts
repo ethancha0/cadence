@@ -2,17 +2,18 @@
 //
 // Deploy with --no-verify-jwt: neither caller is signed in, and each path checks its own secret.
 //   /          Postgres (pg_net, from cadence_text_kick() in supabase/text-reminders.sql), with the shared secret in
-//              `x-cadence-secret`. Sends what's queued.
+//              `x-cadence-secret`. Reads the Google calendar blocks come from, if one is picked, then sends what's queued.
 //   /inbound   Sendblue's receive webhook, signed in `X-Sendblue-Signature`. See inbound.ts.
 //
 // Secrets (supabase secrets set …): CADENCE_TEXT_SECRET (same value as the Vault secret cadence_text_secret),
 // SENDBLUE_API_KEY_ID, SENDBLUE_API_SECRET_KEY, SENDBLUE_FROM_NUMBER and SENDBLUE_WEBHOOK_SECRET (the one given to
-// Sendblue with the webhook). GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, if set, let a moved block move its Google event.
+// Sendblue with the webhook). GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET let it read and change Google Calendar.
 // ANTHROPIC_API_KEY, if set, lets Claude read the replies that aren't one of the usual words.
 // SUPABASE_URL and the secret key (SUPABASE_SECRET_KEYS, or the legacy SUPABASE_SERVICE_ROLE_KEY) are provided by Supabase.
 //
 // Logs name texts by id only: never a phone number or what a text says.
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { syncBlocks } from "../_shared/calendar-sync.ts";
 import { type MessengerConfig, messengerConfig, send, type SendResult } from "../_shared/messenger.ts";
 import { sameSecret, serviceKey } from "../_shared/server.ts";
 import { claude } from "./claude.ts";
@@ -31,14 +32,16 @@ const client = () => createClient(Deno.env.get("SUPABASE_URL")!, serviceKey(), {
 
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response("POST only", { status: 405 });
+  const google = { clientId: Deno.env.get("GOOGLE_CLIENT_ID") ?? "", clientSecret: Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "" };
   if (new URL(req.url).pathname.endsWith("/inbound")) {
-    const google = { clientId: Deno.env.get("GOOGLE_CLIENT_ID") ?? "", clientSecret: Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "" };
     return inbound(req, client(), Deno.env.get("SENDBLUE_WEBHOOK_SECRET")?.trim(), google, claude(Deno.env.get("ANTHROPIC_API_KEY")?.trim()));
   }
   const secret = Deno.env.get("CADENCE_TEXT_SECRET");
   if (!secret || !sameSecret(req.headers.get("x-cadence-secret") ?? "", secret)) return new Response("Unauthorized", { status: 401 });
 
   const db = client();
+  // First, so a block that was just moved isn't texted about at its old time: cadence_text_next() drops those.
+  await syncBlocks(db, google);
   let cfg: MessengerConfig | null = null;
   let setup = "";
   try {

@@ -17,6 +17,9 @@ export interface Backend {
   saveSettings(s: Settings): Promise<void>;
   loadDaySettings(): Promise<DaySettings>;
   saveDaySettings(s: DaySettings): Promise<void>;
+  /** The id of the Google calendar blocks come from; null when they're planned in Cadence. */
+  loadBlockCalendar(): Promise<string | null>;
+  saveBlockCalendar(id: string | null): Promise<void>;
   /** Calls `onChange` when the data changes somewhere else (another device, tab or window). Returns an unsubscribe. */
   subscribe(onChange: () => void): () => void;
 }
@@ -100,6 +103,21 @@ class SupabaseBackend implements Backend {
     const { data: auth } = await this.sb.auth.getUser();
     if (!auth.user) throw new Error("Signed out");
     const { error } = await this.sb.from("day_settings").upsert({ user_id: auth.user.id, ...s, updated_at: new Date().toISOString() });
+    if (error) throw error;
+  }
+
+  async loadBlockCalendar(): Promise<string | null> {
+    // Its own query: before supabase/text-reminders.sql has been re-run the column doesn't exist, and nothing else should fail.
+    const { data } = await this.sb.from("day_settings").select("block_calendar").maybeSingle();
+    return (data as { block_calendar?: string | null } | null)?.block_calendar ?? null;
+  }
+
+  async saveBlockCalendar(id: string | null) {
+    const { data: auth } = await this.sb.auth.getUser();
+    if (!auth.user) throw new Error("Signed out");
+    const { error } = await this.sb.from("day_settings").upsert({
+      user_id: auth.user.id, block_calendar: id, block_calendar_next_at: new Date(0).toISOString(), block_calendar_synced_at: null, block_calendar_error: null,
+    });
     if (error) throw error;
   }
 
@@ -201,6 +219,13 @@ class LocalBackend implements Backend {
       localStorage.setItem(DAY_KEY, JSON.stringify(s));
     } catch {}
   }
+
+  // Demo mode has no Google account, so blocks are always planned in Cadence.
+  async loadBlockCalendar() {
+    return null;
+  }
+
+  async saveBlockCalendar() {}
 
   // Demo data lives in this browser only; other windows of it hear about writes from the store directly.
   subscribe() {

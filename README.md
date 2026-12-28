@@ -32,7 +32,7 @@ New accounts start empty, so add your categories at the bottom of the **Tasks** 
 
 ### Calendars on the Week page
 
-**Connect Google Calendar (recommended).** Settings → Calendars → *Connect Google Calendar* imports every calendar in your Google account, each with an on/off switch and a colour. Calendars you add to Google later show up on their own the next time you open Week or Settings. Cadence asks to read your calendar list and to read and add events. It adds an event only when you confirm one from quick capture on the Tasks page, and never changes or deletes existing events. One-time setup:
+**Connect Google Calendar (recommended).** Settings → Calendars → *Connect Google Calendar* imports every calendar in your Google account, each with an on/off switch and a colour. Calendars you add to Google later show up on their own the next time you open Week or Settings. Cadence asks to read your calendar list and to read and add events. It adds an event when you confirm one from quick capture on the Tasks page, or when you or Claude plan a block that belongs there. It moves an event only along with its block, and never deletes one. One-time setup:
 
 1. In [Google Cloud Console](https://console.cloud.google.com), create a project (or pick one), then **APIs & Services → Library → Google Calendar API → Enable**.
 2. **Google Auth Platform** (the OAuth consent screen): *Branding*: app name "Cadence" and your email. *Audience*: External, and add your Google address under *Test users*. *Data Access → Add or remove scopes*: add `.../auth/calendar.calendarlist.readonly` and `.../auth/calendar.events`. (If you set this up before quick capture with `calendar.events.readonly`, add `calendar.events` here, then click **Reconnect** in Cadence's Settings → Calendars.)
@@ -40,6 +40,16 @@ New accounts start empty, so add your categories at the bottom of the **Tasks** 
 4. *Clients → Create client → Web application*. Under **Authorized redirect URIs** add `http://localhost:3000/api/google/callback`, plus `https://<your production origin>/api/google/callback` once you deploy.
 5. Put the client ID and secret in `.env.local` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (server-only: no `NEXT_PUBLIC_`), and in your host's environment variables when you deploy.
 6. Run [`supabase/google.sql`](supabase/google.sql) in the Supabase SQL editor, restart `pnpm dev`, and click *Connect Google Calendar*.
+
+**Take your timeblocks from Google Calendar.** In Settings → Calendars, set *Timeblocks come from* to a calendar you use only for timeblocks. Cadence then follows it: add, move, resize or delete an event there, and reminders, text answers, the check-in and the Plan page know within a minute, or right away when you text. The Week page goes away, since that calendar is your week.
+
+- **Category:** a title Cadence has seen before keeps its category. Otherwise it's the category whose full name is in the title, so "Bass practice" is Bass. An event that names none still gets reminders, but can't be started until its title does.
+- **Both ways:** moving, adding or shortening a block by text or through Claude changes the event. If Google doesn't take the change, it's undone and you're told. Skipping or dropping a block leaves the event where it is.
+- **On record:** started and skipped blocks, and anything before today, stay as they happened. A block you missed today and move to later is planned again. Deleting today's event deletes its miss.
+- All-day events are ignored, and so are your other calendars. The next 14 days are read.
+- When you switch this on, blocks planned in Cadence from today on are replaced by what's in the calendar.
+
+It needs [text reminders](#text-reminders) set up, since the `cadence-text` function does the reading, with `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` among its secrets.
 
 **Or paste an iCal address.** Without the Google setup, the same Settings section takes secret iCal addresses. In Google Calendar on the web: **Settings → *your calendar* → Integrate calendar → Secret address in iCal format**. Paste it into Cadence's **Settings → Calendars** and pick a colour. Repeat for each calendar. Cadence only reads these feeds (through `/api/calendar`, which only fetches `calendar.google.com` iCal addresses) and never writes to your calendar. Anyone with a secret address can read that calendar, so treat it like a password. In demo mode the Week page shows a sample timetable instead.
 
@@ -93,6 +103,8 @@ One-time setup:
 6. **In Cadence: Settings → Google Sheet.** Paste the Sheet's link and Save. For each category, type the **Goal** it logs to, exactly as it's spelled in the Sheet's Goals tab (`Goals!A2:A10`), and the **Full at** minutes (e.g. LeetCode 45, Bass 30, Resume & portfolio 60; `0` for goals where finishing the task is the Full session, like Gym). Categories with no goal aren't synced. **Sync the last 7 days** writes days from before you set this up.
 7. **Optional:** the Sheet's *Logged by* dropdown only lists Check-in and Manual. The API accepts `Cadence` anyway, but Sheets may flag those cells as invalid. To clear it, select column H of Tasks → **Data → Data validation** → add `Cadence` to the list.
 
+**Your texts in the Sheet (optional).** Run [`supabase/text-log.sql`](supabase/text-log.sql) after `text-reminders.sql`, deploy `sheet-sync` again, and tick *Copy my texts to a Texts tab* in Settings → Google Sheet. Every text, yours and Cadence's, becomes a row: date, time, type, category, message, and for a reply, which text it answers and how many minutes it took. The first run copies all the texts so far, and new ones follow within about 5 minutes. Leave the *Id* column alone: it's how a text isn't added twice.
+
 **Full or Minimum when you tick a task.** In a category that syncs, ticking a task asks *Finished · Full* or *Did part · Minimum* (Esc cancels); categories that don't sync tick straight away. The hard stop's "Yes, it's done" counts as finished. Through the Claude connector, `complete_task` and `add_task` take `level: "full"` or `"minimum"` (`complete_task` still accepts the older `full: true`/`false`). Tasks ticked before this existed stay Minimum unless their minutes reach *Full at*. Projects set up earlier need [`supabase/sheet-sync.sql`](supabase/sheet-sync.sql) run once more (it adds `tasks.done_full`); until then ticking works but always logs Minimum.
 
 Settings shows when Cadence last wrote, and any day it couldn't write with the reason (for example "No access to the Sheet: share it with …", or a goal that isn't in the Goals tab). Function logs are under **Edge Functions → sheet-sync → Logs**. In demo mode the section is disabled.
@@ -111,13 +123,13 @@ The check-in says how today's blocks went, then names every open task due today 
 | `DONE` | Finishes the running session |
 | `20`, after a session ends | Lowers the minutes logged. `bass 20 min` names which session |
 | `TODAY` | Lists today's blocks |
-| `SAME`, or `bass 8:30, leetcode 2` | Copies your last planned day, or plans one block each, as long as that category's last one. They aren't added to Google Calendar |
+| `SAME`, or `bass 8:30, leetcode 2` | Copies your last planned day, or plans one block each, as long as that category's last one. They're added to Google Calendar if your timeblocks come from there |
 | `SHORTER`, `DROP` | Halves, or skips, that category's blocks for the rest of the week |
 | `PAUSE`, `PAUSE 5 days`, `RESUME` | Stops texts for the rest of today or that many days, or turns them back on |
 
 A reply is about the last text from the past 12 hours, unless it names a category: `skip bass`, `leetcode 4pm`, `go bass`. Every change gets an answer, and anything else gets a list of the replies.
 
-**Writing normally (optional).** With a Claude API key, anything that isn't one of those replies goes to Claude: "what's tomorrow look like?", "how much bass this week?", "push thursday's bass to 3 and skip leetcode, sore hand". Claude picks from the same actions or answers in a sentence or two. The same rules decide what's allowed, a skip reason has to be in your own words, and Cadence reports what it changed. It can't log time Cadence didn't track, change past days, or add, rename or delete tasks. Claude gets your text, the last few texts, your category names and goals, two weeks of block times and statuses, minutes logged, and your open tasks with their names and due dates. An answer that names a task passes through Sendblue; so does the nightly check-in. Other reminders and the usual replies only name the category. It isn't sent block labels or skip reasons saved in the app. The usual replies never go to Claude. Past 60 texts in 24 hours it isn't asked.
+**Writing normally (optional).** With a Claude API key, anything that isn't one of those replies goes to Claude: "what's tomorrow look like?", "how much bass this week?", "push thursday's bass to 3 and skip leetcode, sore hand". Claude picks from the same actions or answers in a sentence or two. The same rules decide what's allowed, a skip reason has to be in your own words, and Cadence reports what it changed. It can't log time Cadence didn't track, change past days, or add, rename or delete tasks. Claude gets your text, the last few texts, your category names and goals, two weeks of block times and statuses, minutes logged, and your open tasks with their names and due dates. An answer that names a task passes through Sendblue; so does the nightly check-in. Other reminders and the usual replies only name the category, except that an answer uses the title of a block without one. It isn't sent skip reasons saved in the app, or a block's title unless it has no category. The usual replies never go to Claude. Past 60 texts in 24 hours it isn't asked.
 
 It runs with Cadence closed. A Postgres job checks every minute and queues texts in `text_messages`, `pg_net` pings the `cadence-text` Edge Function, and the function sends them through [Sendblue](https://sendblue.com). Replies come back to the same function, which acts on them with the functions in `supabase/session-actions.sql`. A second job ends timed blocks whose timer ran out with no window open. If you started by text, it also moves on to the next block and closes the session.
 
@@ -134,7 +146,7 @@ One-time setup:
    npx supabase functions deploy cadence-text --no-verify-jwt
    ```
 
-   Neither Postgres nor Sendblue is a signed-in user, so the function checks those secrets instead and does nothing without them. To move Google Calendar events along with their blocks, it also needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, the same two as the Claude connector.
+   Neither Postgres nor Sendblue is a signed-in user, so the function checks those secrets instead and does nothing without them. To read timeblocks from Google Calendar, and move events along with their blocks, it also needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, the same two as the Claude connector.
    To let Claude read the texts that aren't one of the usual replies, set `ANTHROPIC_API_KEY` too ([Quick capture](#quick-capture) has how to get one). Each of those texts costs a cent or two.
 3. **Point Sendblue at it**, with the second secret:
 
@@ -169,7 +181,7 @@ Add Cadence to Claude as a custom connector, and Claude can read your categories
 | `recent_notes` | Latest pro/delta notes, optionally one category |
 | `suggest_split` | Cadence's own split (`lib/split.ts`) of N minutes across tasks. It only suggests: nothing starts |
 | `add_task`, `complete_task` | Add a to-do, or tick one off. Ticking one off also counts toward the Google Sheet, like doing it in the app. `level` says Full or Minimum for a Sheet-synced category (on `add_task`, the level it logs at when it's ticked off without one). `add_task` with `due_date` and `due_time` also puts it on your Google Calendar |
-| `add_planned_session` | Put a timeblock on the Week page, and on your primary Google Calendar if you connected it (`add_to_google_calendar: false` skips that). Times are read in your timezone; Claude is warned about overlaps. The result has the Google event's id and link |
+| `add_planned_session` | Plan a timeblock. It goes on the Google calendar your timeblocks come from, or else on your primary one if you connected it (`add_to_google_calendar: false` skips that). Times are read in your timezone; Claude is warned about overlaps. The result has the Google event's id and link |
 | `move_planned_session` | Move a timeblock, with its reminders and the Google Calendar event Cadence made for it. A missed or skipped one stays on record, and a new block is added |
 | `start_planned_session` | Start a block's timer. It runs by itself with Cadence closed and ends on time |
 | `skip_planned_session` | Skip a block, with your reason |
@@ -231,6 +243,8 @@ Import the repo, set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLIS
 | `supabase/text-reminders.sql`, `supabase/functions/cadence-text/`, `supabase/functions/_shared/messenger.ts` | Text reminders: `cadence_reminder_tick()` queues texts, `cadence_session_tick()` ends blocks with no window open, and the Edge Function sends the queue. `messenger.ts` is the only file that knows about Sendblue. |
 | `lib/when.ts`, `supabase/functions/_shared/replies.ts` | Text replies: `when.ts` reads the words and times (pure, unit-tested), `replies.ts` acts on them and writes the answer. `cadence-text/inbound.ts` checks Sendblue's signature first. |
 | `supabase/functions/_shared/understand.ts`, `supabase/functions/cadence-text/claude.ts` | Texts `when.ts` can't read: what Claude is told, the checks on what it says, and the call itself. |
+| `supabase/functions/_shared/calendar-sync.ts`, `cadence_sync_calendar_as()` in `supabase/session-actions.sql` | Timeblocks from Google Calendar: reads the calendar picked in Settings and makes `planned_sessions` match it. The `cadence-text` function runs it every minute and before each answer. |
+| `supabase/text-log.sql`, `supabase/functions/_shared/text-log.ts` | Copies texts to the Sheet's Texts tab. |
 | `supabase/session-actions.sql`, `supabase/functions/_shared/plan.ts` | Move, start, skip and finish from outside the app: one Postgres function each, and the task picking that `suggest_split` and starting share. The app has its own code for these, in `lib/store.tsx`. |
 | `supabase/functions/cadence-mcp/`, `supabase/connector.sql` | The Claude connector: `index.ts` checks the caller's token and serves the OAuth discovery document (`@supabase/server`), and `server.ts` defines the MCP tools, which run as that user through RLS. |
 | `app/oauth/consent/page.tsx`, `components/ClaudeSettings.tsx` | The consent page Supabase's OAuth server sends you to (Allow and Deny are a Server Action that redirects back to Claude), and Settings → Claude connector (the address to paste, connected apps, Disconnect). |
