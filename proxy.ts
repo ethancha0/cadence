@@ -4,7 +4,7 @@ import { SUPABASE_KEY, SUPABASE_URL, supabaseConfigured } from "@/lib/supabase/c
 
 // Called by the Mac app with a token instead of cookies. It checks the token itself and answers 401, not a redirect.
 const TOKEN_PATH = "/api/agenda";
-const PUBLIC_PATHS = ["/login", "/signup", "/forgot-password", "/auth"];
+const PUBLIC_PATHS = ["/login", "/signup", "/forgot-password", "/auth", "/privacy"];
 
 // Refreshes the Supabase session cookie and sends signed-out visitors to /login.
 // In local demo mode (no Supabase env vars) everything is open.

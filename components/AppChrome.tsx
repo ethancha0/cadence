@@ -7,12 +7,12 @@ import { Nav } from "@/components/Nav";
 import { SwitchOverlay } from "@/components/SwitchOverlay";
 import { StoreProvider } from "@/lib/store";
 
-const AUTH_PATHS = ["/login", "/signup", "/forgot-password", "/reset-password", "/oauth/consent"];
+const BARE_PATHS = ["/login", "/signup", "/forgot-password", "/reset-password", "/oauth/consent", "/privacy"];
 
-/** App shell: data store, nav, and the hard-stop overlay (on every page except sign-in). */
+/** App shell: data store, nav, and the hard-stop overlay (on every page except sign-in and the privacy policy). */
 export function AppChrome({ children }: { children: ReactNode }) {
   const path = usePathname();
-  if (AUTH_PATHS.includes(path)) return children;
+  if (BARE_PATHS.includes(path)) return children;
   // The desktop overlay is its own small window: no nav, and it shows the hard stop itself.
   if (path === "/overlay") return <StoreProvider poll={15_000}>{children}</StoreProvider>;
   return (
