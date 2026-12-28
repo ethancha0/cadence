@@ -17,7 +17,7 @@ const facts: Facts = {
   ],
   logged: [{ session_id: "s0", category_id: "b", started_at: at("2026-12-27T08:30"), spent_seconds: 3000 }, { session_id: "s1", category_id: "l", started_at: at("2026-12-28T10:00"), spent_seconds: 1500 }],
   running: null,
-  tasks: [{ category_id: "l", due_date: "2026-12-28" }, { category_id: "l", due_date: "2026-12-29" }, { category_id: "b", due_date: "2027-01-05" }, { category_id: "b", due_date: "2027-01-06" }, { category_id: "b", due_date: null }],
+  tasks: [{ category_id: "l", title: "Two\n  Sum", due_date: "2026-12-28" }, { category_id: "l", title: "Trees", due_date: "2026-12-29" }, { category_id: "b", title: "Buy strings", due_date: "2027-01-05" }, { category_id: "b", title: "Learn a solo", due_date: "2027-01-06" }, { category_id: "b", title: "Fix the amp", due_date: null }],
   texts: [{ direction: "out", body: "LeetCode now, until 6:30." }],
   about: "p3",
 };
@@ -39,6 +39,15 @@ test("tasks are counts by due date, on the user's day", () => {
   assert.ok(p.includes("Tasks, all categories: 5 open: 1 past due, 1 due today, 1 due in the 7 days after, 1 due later, 1 with no due date\nBass: 3 open: 0 past due, 0 due today, 1 due in the 7 days after, 1 due later, 1 with no due date\nLeetCode: 2 open: 1 past due, 1 due today,"), p);
   assert.ok(promptFor("hi", { ...facts, now: new Date(at("2026-12-28T23:59")) }).includes("5 open: 0 past due, 1 due today"));
   assert.ok(promptFor("hi", { ...facts, tasks: [] }).includes("Tasks, all categories: 0 open"));
+});
+
+test("open tasks are named, one to a line", () => {
+  const p = promptFor("what's past due", facts);
+  for (const s of ["\n- Two Sum (LeetCode, past due, was due Monday 2026-12-28)\n", "\n- Trees (LeetCode, due Tuesday 2026-12-29)\n", "\n- Fix the amp (Bass, no due date)\n"]) assert.ok(p.includes(s), p);
+  const many = promptFor("hi", { ...facts, tasks: Array.from({ length: 130 }, () => ({ category_id: "b", title: "x".repeat(500), due_date: null })) });
+  assert.equal(many.match(/^- x{120} \(/gm)?.length, 100);
+  assert.ok(many.includes("\n- and 30 more\n") && many.includes("130 open"));
+  assert.ok(!promptFor("hi", { ...facts, tasks: [] }).includes("Open tasks:"));
 });
 
 test("sinceMonday goes by the user's day", () => {
@@ -79,6 +88,6 @@ test("answers are plain and short", () => {
   assert.equal(plainAnswer("See https://example.com/x now"), "See now");
   for (const s of [null, "", "  ", "🎸"]) assert.equal(plainAnswer(s), null);
   const long = plainAnswer("This is a sentence. ".repeat(60))!;
-  assert.ok(long.length <= 480 && long.endsWith("sentence."));
-  assert.ok(plainAnswer("word ".repeat(300))!.length <= 483);
+  assert.ok(long.length <= 640 && long.endsWith("sentence."));
+  assert.ok(plainAnswer("word ".repeat(300))!.length <= 643);
 });

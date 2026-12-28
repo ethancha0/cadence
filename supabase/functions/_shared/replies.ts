@@ -308,7 +308,7 @@ export async function answer(db: Db, creds: Creds, m: Incoming, f: typeof fetch 
           .order("started_at", { ascending: true }).limit(500),
       ),
       must<{ id: string }[]>(own("sessions", "id").is("ended_at", null).order("started_at", { ascending: false }).limit(1)),
-      must<Facts["tasks"]>(own("tasks", "category_id, due_date").is("done_at", null).limit(1000)),
+      must<Facts["tasks"]>(own("tasks", "category_id, title, due_date").is("done_at", null).order("due_date", { ascending: true, nullsFirst: false }).limit(1000)),
       must<Facts["texts"]>(
         own("text_messages", "direction, body").in("status", ["sending", "sent", "processed"]).gt("created_at", new Date(now.getTime() - CONTEXT_MS).toISOString())
           .order("created_at", { ascending: false }).limit(8),
